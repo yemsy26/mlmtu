@@ -1,0 +1,569 @@
+//! Hybrid post-quantum TLS 1.3 handshake probe.
+//!
+//! [`execute_tls_probe`] performs a single TLS 1.3 handshake (RFC 8446,
+//! Section 2) against a target endpoint while offering exactly one key
+//! exchange group, selected by [`KeyExchangeProfile`]:
+//!
+//! * `X25519` (IANA `NamedGroup` `0x001D`, RFC 8446, Section 4.2.7), or
+//! * `X25519MLKEM768` (IANA `NamedGroup` `0x11EC`,
+//!   draft-ietf-tls-ecdhe-mlkem), a hybrid of X25519 and ML-KEM-768
+//!   (FIPS 203) whose 1,216-byte client key share pushes the `ClientHello`
+//!   past a typical single TCP segment.
+//!
+//! The TCP transport is wrapped in a [`FragmentedStream`] so that outbound
+//! handshake bytes can be segmented to emulate small path MTUs, and so that
+//! on-the-wire counters are preserved even when the handshake fails.
+//!
+//! All cryptography is performed by `rustls` with the
+//! [`rustls::crypto::aws_lc_rs`] provider; nothing here implements a
+//! cryptographic primitive.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{aws_lc_rs, CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use serde::Serialize;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+use crate::net::{FragmentedStream, StreamMetrics};
+use crate::MlmtuError;
+
+/// Key exchange group offered by the probe in the `supported_groups` and
+/// `key_share` extensions of the `ClientHello` (RFC 8446, Sections 4.2.7
+/// and 4.2.8). Exactly one group is offered per probe, so the server must
+/// either accept it or abort the handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum KeyExchangeProfile {
+    /// Classic elliptic-curve Diffie-Hellman over Curve25519
+    /// (IANA `NamedGroup` `0x001D`, RFC 8446, Section 4.2.7; RFC 7748).
+    ClassicX25519,
+    /// Hybrid X25519 + ML-KEM-768 key agreement
+    /// (IANA `NamedGroup` `0x11EC`, draft-ietf-tls-ecdhe-mlkem; ML-KEM per
+    /// FIPS 203). The client key share carries a 1,184-byte ML-KEM-768
+    /// encapsulation key plus a 32-byte X25519 public key.
+    HybridX25519MlKem768,
+}
+
+impl KeyExchangeProfile {
+    /// Returns the IANA TLS `NamedGroup` code point of this profile
+    /// (RFC 8446, Section 4.2.7).
+    pub fn iana_code_point(self) -> u16 {
+        match self {
+            Self::ClassicX25519 => 0x001D,
+            Self::HybridX25519MlKem768 => 0x11EC,
+        }
+    }
+
+    /// Returns the IANA registry name of this profile's `NamedGroup`.
+    pub fn iana_name(self) -> &'static str {
+        match self {
+            Self::ClassicX25519 => "X25519",
+            Self::HybridX25519MlKem768 => "X25519MLKEM768",
+        }
+    }
+
+    /// Builds a [`CryptoProvider`] derived from
+    /// [`aws_lc_rs::default_provider`] whose `kx_groups` contains only this
+    /// profile's group. Cipher suites, signature verification algorithms
+    /// and randomness remain those of the `aws-lc-rs` default provider.
+    pub fn crypto_provider(self) -> CryptoProvider {
+        let group = match self {
+            Self::ClassicX25519 => aws_lc_rs::kx_group::X25519,
+            Self::HybridX25519MlKem768 => aws_lc_rs::kx_group::X25519MLKEM768,
+        };
+        CryptoProvider {
+            kx_groups: vec![group],
+            ..aws_lc_rs::default_provider()
+        }
+    }
+}
+
+impl fmt::Display for KeyExchangeProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.iana_name())
+    }
+}
+
+/// Parameters of a single TLS 1.3 handshake probe.
+#[derive(Debug, Clone)]
+pub struct ProbeConfig {
+    /// Host name sent in the `server_name` extension (RFC 6066, Section 3;
+    /// RFC 8446, Section 4.2) and used for certificate name validation.
+    /// May also be an IP address literal.
+    pub target_host: String,
+    /// TCP endpoint to connect to, as `host:port` or `ip:port`.
+    pub target_addr: String,
+    /// Key exchange group to offer (RFC 8446, Section 4.2.7).
+    pub profile: KeyExchangeProfile,
+    /// Maximum bytes per underlying TCP write. `Some(n)` segments the
+    /// handshake flights into writes of at most `n` bytes; `None` disables
+    /// artificial segmentation (`usize::MAX`) while still measuring traffic.
+    /// `Some(0)` is rejected with [`MlmtuError::InvalidChunkSize`].
+    pub max_chunk_size: Option<usize>,
+    /// Optional non-blocking pause inserted between consecutive segments.
+    pub inter_chunk_delay: Option<Duration>,
+    /// Global deadline covering both the TCP connect and the TLS handshake,
+    /// measured from the start of the probe.
+    pub timeout: Duration,
+    /// Disables server certificate chain and host name validation
+    /// (RFC 8446, Section 4.4.2.4) via [`NoCertVerification`], while still
+    /// verifying the `CertificateVerify` signature (Section 4.4.3).
+    /// Intended only for lab endpoints and self-signed test servers.
+    pub allow_invalid_certs: bool,
+}
+
+/// Outcome and wire-level measurements of a single TLS 1.3 handshake probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HandshakeTelemetry {
+    /// Key exchange profile offered in the `ClientHello`.
+    pub profile_requested: KeyExchangeProfile,
+    /// `true` if the TLS 1.3 handshake completed (client `Finished` sent,
+    /// RFC 8446, Section 4.4.4).
+    pub succeeded: bool,
+    /// Negotiated `NamedGroup` as reported by `rustls`, e.g.
+    /// `"X25519MLKEM768"`; `None` if the handshake failed.
+    pub negotiated_kx_group: Option<String>,
+    /// Negotiated TLS 1.3 cipher suite (RFC 8446, Appendix B.4).
+    pub negotiated_cipher_suite: Option<String>,
+    /// Negotiated protocol version (RFC 8446, Section 4.2.1).
+    pub protocol_version: Option<String>,
+    /// Wall-clock duration of the TLS handshake only (excluding TCP
+    /// connect), in microseconds. `0` if the handshake was never started.
+    pub handshake_duration_us: u128,
+    /// Bytes written to the TCP socket during the handshake.
+    pub bytes_sent: u64,
+    /// Bytes read from the TCP socket during the handshake.
+    pub bytes_received: u64,
+    /// Number of successful TCP write calls during the handshake; with
+    /// `TCP_NODELAY` this approximates the number of segments emitted.
+    pub write_syscalls: u64,
+    /// Human-readable cause of failure (TCP error, TLS alert, or timeout);
+    /// `None` on success.
+    pub failure_reason: Option<String>,
+}
+
+impl HandshakeTelemetry {
+    /// Builds a failed-probe record preserving the given wire counters.
+    fn failure(
+        profile: KeyExchangeProfile,
+        reason: String,
+        metrics: StreamMetrics,
+        handshake_duration_us: u128,
+    ) -> Self {
+        Self {
+            profile_requested: profile,
+            succeeded: false,
+            negotiated_kx_group: None,
+            negotiated_cipher_suite: None,
+            protocol_version: None,
+            handshake_duration_us,
+            bytes_sent: metrics.bytes_written,
+            bytes_received: metrics.bytes_read,
+            write_syscalls: metrics.write_syscalls,
+            failure_reason: Some(reason),
+        }
+    }
+}
+
+/// Server certificate verifier that accepts any certificate chain and
+/// server name.
+///
+/// # Security
+///
+/// This skips X.509 path validation and identity checks
+/// (RFC 8446, Section 4.4.2.4), so it provides **no authentication** and
+/// must only be used for diagnostics against lab or self-signed endpoints.
+/// The handshake signature in `CertificateVerify` (RFC 8446, Section 4.4.3)
+/// is still verified against the presented leaf key using the
+/// `aws-lc-rs` default provider's signature verification algorithms, so the
+/// peer must at least possess the private key of the certificate it sent.
+#[derive(Debug)]
+pub struct NoCertVerification {
+    /// Signature algorithms used for `CertificateVerify` checks.
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl NoCertVerification {
+    /// Creates a verifier delegating signature checks to
+    /// `aws_lc_rs::default_provider().signature_verification_algorithms`.
+    pub fn new() -> Self {
+        Self {
+            algorithms: aws_lc_rs::default_provider().signature_verification_algorithms,
+        }
+    }
+}
+
+impl Default for NoCertVerification {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ServerCertVerifier for NoCertVerification {
+    /// Unconditionally accepts the server certificate chain and name.
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    /// Verifies a TLS 1.2 `ServerKeyExchange` signature with `aws-lc-rs`.
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    /// Verifies a TLS 1.3 `CertificateVerify` signature (RFC 8446,
+    /// Section 4.4.3) with `aws-lc-rs`.
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    /// Advertises the signature schemes supported by the `aws-lc-rs`
+    /// provider in `signature_algorithms` (RFC 8446, Section 4.2.3).
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+/// Builds a TLS 1.3-only client configuration for `config`.
+fn build_client_config(config: &ProbeConfig) -> Result<ClientConfig, MlmtuError> {
+    let builder = ClientConfig::builder_with_provider(Arc::new(config.profile.crypto_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+
+    let client_config = if config.allow_invalid_certs {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertVerification::new()))
+            .with_no_client_auth()
+    } else {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
+    Ok(client_config)
+}
+
+/// Executes one TLS 1.3 handshake probe and returns its telemetry.
+///
+/// Network-level outcomes (TCP connect failure, TLS alert such as
+/// `handshake_failure` when the server shares no group, RFC 8446,
+/// Section 4.1.1, connection reset, or deadline expiry) are reported as
+/// `Ok(HandshakeTelemetry { succeeded: false, .. })`, with the bytes and
+/// writes that reached the socket before the failure preserved.
+///
+/// The probe offers only TLS 1.3 and only the group selected by
+/// [`ProbeConfig::profile`]. `TCP_NODELAY` is enabled so that each
+/// fragment is handed to the network without Nagle coalescing.
+///
+/// # Errors
+///
+/// * [`MlmtuError::InvalidChunkSize`] if `max_chunk_size == Some(0)`
+///   (checked before any socket is opened).
+/// * [`MlmtuError::InvalidServerName`] if `target_host` is not a valid
+///   DNS name or IP address.
+/// * [`MlmtuError::TlsConfig`] if `rustls` rejects the configuration.
+/// * [`MlmtuError::Io`] if `TCP_NODELAY` cannot be set on the socket.
+pub async fn execute_tls_probe(config: ProbeConfig) -> Result<HandshakeTelemetry, MlmtuError> {
+    let deadline = tokio::time::Instant::now() + config.timeout;
+    let profile = config.profile;
+
+    let chunk_size = match config.max_chunk_size {
+        Some(0) => return Err(MlmtuError::InvalidChunkSize),
+        Some(n) => n,
+        None => usize::MAX,
+    };
+    let server_name = ServerName::try_from(config.target_host.clone())
+        .map_err(|_| MlmtuError::InvalidServerName(config.target_host.clone()))?;
+    let connector = TlsConnector::from(Arc::new(build_client_config(&config)?));
+
+    let tcp = match tokio::time::timeout_at(deadline, TcpStream::connect(&config.target_addr)).await
+    {
+        Ok(Ok(tcp)) => tcp,
+        Ok(Err(e)) => {
+            return Ok(HandshakeTelemetry::failure(
+                profile,
+                format!("TCP connect to {} failed: {e}", config.target_addr),
+                StreamMetrics::default(),
+                0,
+            ))
+        }
+        Err(_) => {
+            return Ok(HandshakeTelemetry::failure(
+                profile,
+                format!(
+                    "timeout: TCP connect to {} exceeded {} ms",
+                    config.target_addr,
+                    config.timeout.as_millis()
+                ),
+                StreamMetrics::default(),
+                0,
+            ))
+        }
+    };
+    tcp.set_nodelay(true)?;
+
+    let stream = FragmentedStream::new(tcp, chunk_size, config.inter_chunk_delay)?;
+    let metrics = stream.metrics_handle();
+
+    let started = Instant::now();
+    let outcome = tokio::time::timeout_at(deadline, connector.connect(server_name, stream)).await;
+    let handshake_duration_us = started.elapsed().as_micros();
+    // Snapshot before any post-handshake traffic; the handle outlives the
+    // stream even when `connect` consumed and dropped it on failure.
+    let wire = metrics.snapshot();
+
+    let telemetry = match outcome {
+        Ok(Ok(tls_stream)) => {
+            let (_, conn) = tls_stream.get_ref();
+            HandshakeTelemetry {
+                profile_requested: profile,
+                succeeded: true,
+                negotiated_kx_group: conn
+                    .negotiated_key_exchange_group()
+                    .map(|g| format!("{:?}", g.name())),
+                negotiated_cipher_suite: conn
+                    .negotiated_cipher_suite()
+                    .map(|s| format!("{:?}", s.suite())),
+                protocol_version: conn.protocol_version().map(|v| format!("{v:?}")),
+                handshake_duration_us,
+                bytes_sent: wire.bytes_written,
+                bytes_received: wire.bytes_read,
+                write_syscalls: wire.write_syscalls,
+                failure_reason: None,
+            }
+        }
+        Ok(Err(e)) => HandshakeTelemetry::failure(
+            profile,
+            format!("TLS handshake failed: {e}"),
+            wire,
+            handshake_duration_us,
+        ),
+        Err(_) => HandshakeTelemetry::failure(
+            profile,
+            format!(
+                "timeout: TLS handshake did not complete within the {} ms deadline",
+                config.timeout.as_millis()
+            ),
+            wire,
+            handshake_duration_us,
+        ),
+    };
+    Ok(telemetry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{generate_simple_self_signed, CertifiedKey};
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::ServerConfig;
+    use std::net::SocketAddr;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    /// Spawns an ephemeral TLS 1.3 server on `127.0.0.1:0` using a
+    /// self-signed `rcgen` certificate for `localhost` and `provider`.
+    async fn spawn_tls_server(provider: CryptoProvider) -> anyhow::Result<SocketAddr> {
+        let CertifiedKey { cert, key_pair } =
+            generate_simple_self_signed(vec!["localhost".to_string()])?;
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+        let server_config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)?;
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        let mut sink = Vec::new();
+                        let _ = tls.read_to_end(&mut sink).await;
+                    }
+                });
+            }
+        });
+        Ok(addr)
+    }
+
+    /// Server A: full `aws-lc-rs` default provider (X25519MLKEM768 + X25519).
+    async fn spawn_pqc_server() -> anyhow::Result<SocketAddr> {
+        spawn_tls_server(aws_lc_rs::default_provider()).await
+    }
+
+    /// Server B: `aws-lc-rs` provider restricted to classic X25519 only.
+    async fn spawn_classic_only_server() -> anyhow::Result<SocketAddr> {
+        spawn_tls_server(KeyExchangeProfile::ClassicX25519.crypto_provider()).await
+    }
+
+    fn config(addr: SocketAddr, profile: KeyExchangeProfile) -> ProbeConfig {
+        ProbeConfig {
+            target_host: "localhost".to_string(),
+            target_addr: addr.to_string(),
+            profile,
+            max_chunk_size: None,
+            inter_chunk_delay: None,
+            timeout: Duration::from_secs(5),
+            allow_invalid_certs: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_pqc_handshake_succeeds_and_measures_larger_client_hello(
+    ) -> anyhow::Result<()> {
+        let addr = spawn_pqc_server().await?;
+
+        let hybrid =
+            execute_tls_probe(config(addr, KeyExchangeProfile::HybridX25519MlKem768)).await?;
+        let classic = execute_tls_probe(config(addr, KeyExchangeProfile::ClassicX25519)).await?;
+
+        assert!(hybrid.succeeded, "{:?}", hybrid.failure_reason);
+        assert!(classic.succeeded, "{:?}", classic.failure_reason);
+        assert_eq!(
+            hybrid.negotiated_kx_group.as_deref(),
+            Some("X25519MLKEM768")
+        );
+        assert_eq!(classic.negotiated_kx_group.as_deref(), Some("X25519"));
+        assert_eq!(hybrid.protocol_version.as_deref(), Some("TLSv1_3"));
+        assert!(
+            hybrid.bytes_sent > 1200,
+            "hybrid sent {}",
+            hybrid.bytes_sent
+        );
+        // The hybrid key share adds the 1,184-byte ML-KEM-768 encapsulation
+        // key (FIPS 203) on top of the 32-byte X25519 share.
+        assert!(
+            hybrid.bytes_sent >= classic.bytes_sent + 1184,
+            "hybrid {} vs classic {}",
+            hybrid.bytes_sent,
+            classic.bytes_sent
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_pqc_fragmented_handshake_succeeds() -> anyhow::Result<()> {
+        let addr = spawn_pqc_server().await?;
+        let mut cfg = config(addr, KeyExchangeProfile::HybridX25519MlKem768);
+        cfg.max_chunk_size = Some(256);
+
+        let t = execute_tls_probe(cfg).await?;
+        assert!(t.succeeded, "{:?}", t.failure_reason);
+        assert_eq!(t.negotiated_kx_group.as_deref(), Some("X25519MLKEM768"));
+        assert!(
+            t.write_syscalls >= 5,
+            "write_syscalls = {}",
+            t.write_syscalls
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_hybrid_pqc_against_classic_only_server_reports_clean_failure(
+    ) -> anyhow::Result<()> {
+        let addr = spawn_classic_only_server().await?;
+        let t = execute_tls_probe(config(addr, KeyExchangeProfile::HybridX25519MlKem768)).await?;
+
+        assert!(!t.succeeded);
+        assert!(t.bytes_sent > 1200, "bytes_sent = {}", t.bytes_sent);
+        assert!(t.failure_reason.is_some());
+        assert!(t.negotiated_kx_group.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_handshake_timeout_captured_in_telemetry() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut tcp, _)) = listener.accept().await {
+                // Consume the ClientHello but never answer.
+                let mut buf = vec![0u8; 4096];
+                while let Ok(n) = tcp.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut cfg = config(addr, KeyExchangeProfile::HybridX25519MlKem768);
+        cfg.timeout = Duration::from_millis(80);
+        let t = execute_tls_probe(cfg).await?;
+
+        assert!(!t.succeeded);
+        assert!(t.bytes_sent > 0);
+        let reason = t.failure_reason.unwrap_or_default();
+        assert!(reason.contains("timeout"), "reason = {reason}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_failure_reports_zero_counters() -> anyhow::Result<()> {
+        // Bind then drop to obtain a port with no listener.
+        let addr = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        let t = execute_tls_probe(config(addr, KeyExchangeProfile::ClassicX25519)).await?;
+        assert!(!t.succeeded);
+        assert_eq!(
+            (t.bytes_sent, t.bytes_received, t.write_syscalls),
+            (0, 0, 0)
+        );
+        assert!(t.failure_reason.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_inputs_are_rejected_before_connecting() {
+        let addr: SocketAddr = ([127, 0, 0, 1], 9).into();
+        let mut cfg = config(addr, KeyExchangeProfile::ClassicX25519);
+        cfg.max_chunk_size = Some(0);
+        assert!(matches!(
+            execute_tls_probe(cfg).await,
+            Err(MlmtuError::InvalidChunkSize)
+        ));
+
+        let mut cfg = config(addr, KeyExchangeProfile::ClassicX25519);
+        cfg.target_host = "not a valid host!".to_string();
+        assert!(matches!(
+            execute_tls_probe(cfg).await,
+            Err(MlmtuError::InvalidServerName(_))
+        ));
+    }
+
+    #[test]
+    fn profiles_restrict_provider_to_single_group() {
+        for (profile, code) in [
+            (KeyExchangeProfile::ClassicX25519, 0x001D_u16),
+            (KeyExchangeProfile::HybridX25519MlKem768, 0x11EC_u16),
+        ] {
+            let provider = profile.crypto_provider();
+            assert_eq!(provider.kx_groups.len(), 1);
+            assert_eq!(u16::from(provider.kx_groups[0].name()), code);
+            assert_eq!(profile.iana_code_point(), code);
+        }
+    }
+}

@@ -1,0 +1,18 @@
+# Cargo build artifacts
+/target
+
+# Environment files
+.env
+.env.*
+
+# Windows binaries and debug symbols
+*.exe
+*.pdb
+
+# Local editor and agent configuration
+.gemini/
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store

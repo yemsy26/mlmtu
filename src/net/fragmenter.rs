@@ -59,10 +59,14 @@ struct SharedCounters {
 
 /// Adds `n` to `counter`, saturating at [`u64::MAX`].
 fn saturating_add(counter: &AtomicU64, n: u64) {
-    // The closure always returns `Some`, so `fetch_update` cannot fail.
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-        Some(v.saturating_add(n))
-    });
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.saturating_add(n);
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => current = actual,
+        }
+    }
 }
 
 /// Cloneable, thread-safe handle to the counters of a [`FragmentedStream`].

@@ -13,26 +13,25 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+          - label: linux-x86_64
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu
             archive: tar.gz
             bin: mlmtu
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
+          - label: windows-x86_64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
             archive: zip
             bin: mlmtu.exe
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            archive: tar.gz
-            bin: mlmtu
-          - os: macos-latest
-            target: aarch64-apple-darwin
+          - label: macos-universal-pair
+            os: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
             archive: tar.gz
             bin: mlmtu
 
@@ -43,46 +42,51 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.label }}
 
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Package archive (Unix)
+      - name: Build and package (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          PKG="mlmtu-${TAG}-${{ matrix.target }}"
-          mkdir -p "dist/${PKG}"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${PKG}/"
-          cp LICENSE README.md "dist/${PKG}/"
-          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
-          rm -rf "dist/${PKG}"
+          mkdir -p dist
+          IFS=',' read -ra TARGETS <<< "${{ matrix.targets }}"
+          for TARGET in "${TARGETS[@]}"; do
+            cargo build --release --locked --target "${TARGET}"
+            PKG="mlmtu-${TAG}-${TARGET}"
+            mkdir -p "dist/${PKG}"
+            cp "target/${TARGET}/release/${{ matrix.bin }}" "dist/${PKG}/"
+            cp LICENSE README.md "dist/${PKG}/"
+            tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+            rm -rf "dist/${PKG}"
+          done
 
-      - name: Package archive (Windows)
+      - name: Build and package (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $tag = $env:GITHUB_REF_NAME
-          $pkg = "mlmtu-$tag-${{ matrix.target }}"
+          $target = "${{ matrix.targets }}"
+          cargo build --release --locked --target $target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pkg = "mlmtu-$tag-$target"
           New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/$pkg/"
+          Copy-Item "target/$target/release/${{ matrix.bin }}" "dist/$pkg/"
           Copy-Item LICENSE, README.md "dist/$pkg/"
           Compress-Archive -Path "dist/$pkg/*" -DestinationPath "dist/$pkg.zip"
           Remove-Item -Recurse -Force "dist/$pkg"
 
-      - name: Upload archive artifact
+      - name: Upload archive artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-${{ matrix.label }}
           path: dist/mlmtu-*
           if-no-files-found: error
 

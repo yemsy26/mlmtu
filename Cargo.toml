@@ -2,8 +2,13 @@
 name = "mlmtu"
 version = "0.1.0"
 edition = "2021"
-description = "Auditable network diagnostic CLI for TLS 1.3 hybrid post-quantum key exchange (X25519MLKEM768) under TCP segmentation"
+description = "Hybrid post-quantum TLS 1.3 (X25519MLKEM768) handshake and TCP segmentation auditor"
+repository = "https://github.com/yemsy26/mlmtu"
+homepage = "https://github.com/yemsy26/mlmtu"
 license = "MIT"
+keywords = ["pqc", "ml-kem", "tls13", "rustls", "mtu"]
+categories = ["command-line-utilities", "network-programming", "cryptography"]
+readme = "README.md"
 publish = false
 
 [lib]

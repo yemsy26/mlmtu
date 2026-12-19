@@ -235,8 +235,14 @@ pub struct HandshakeTelemetry {
     /// Wall-clock duration of the TLS handshake only (excluding TCP
     /// connect), in microseconds. `0` if the handshake was never started.
     pub handshake_duration_us: u128,
-    /// Bytes written to the TCP socket during the handshake.
+    /// Bytes written to the TCP socket during the handshake (includes
+    /// `ClientHello`, optional `ChangeCipherSpec`, and client `Finished`).
     pub bytes_sent: u64,
+    /// Exact wire length (`5 + record_length`) of the initial TLS
+    /// `ClientHello` record (RFC 8446, Sections 4.1.2 and 5.1), excluding
+    /// later handshake records such as `Finished`; `None` if no
+    /// `ClientHello` record was written (e.g. TCP connect failed).
+    pub client_hello_bytes: Option<u64>,
     /// Bytes read from the TCP socket during the handshake.
     pub bytes_received: u64,
     /// Number of successful TCP write calls during the handshake; with
@@ -266,6 +272,7 @@ impl HandshakeTelemetry {
             protocol_version: None,
             handshake_duration_us,
             bytes_sent: metrics.bytes_written,
+            client_hello_bytes: metrics.client_hello_record_bytes,
             bytes_received: metrics.bytes_read,
             write_syscalls: metrics.write_syscalls,
             failure_reason: Some(reason),
@@ -454,6 +461,7 @@ pub async fn execute_tls_probe(config: ProbeConfig) -> Result<HandshakeTelemetry
                 protocol_version: conn.protocol_version().map(|v| format!("{v:?}")),
                 handshake_duration_us,
                 bytes_sent: wire.bytes_written,
+                client_hello_bytes: wire.client_hello_record_bytes,
                 bytes_received: wire.bytes_read,
                 write_syscalls: wire.write_syscalls,
                 failure_reason: None,
@@ -572,6 +580,14 @@ mod tests {
             hybrid.bytes_sent,
             classic.bytes_sent
         );
+        // Exact ClientHello record delta must equal the 1,184-byte ML-KEM-768
+        // encapsulation key (FIPS 203).
+        let (Some(h_ch), Some(c_ch)) = (hybrid.client_hello_bytes, classic.client_hello_bytes)
+        else {
+            anyhow::bail!("client_hello_bytes not captured");
+        };
+        assert_eq!(h_ch - c_ch, 1184);
+        assert!(h_ch < hybrid.bytes_sent);
         Ok(())
     }
 
@@ -600,6 +616,7 @@ mod tests {
 
         assert!(!t.succeeded);
         assert!(t.bytes_sent > 1200, "bytes_sent = {}", t.bytes_sent);
+        assert_eq!(t.client_hello_bytes, Some(t.bytes_sent));
         assert!(t.failure_reason.is_some());
         assert!(t.negotiated_kx_group.is_none());
         // The server parsed the ClientHello and rejected it with an alert.
@@ -650,6 +667,7 @@ mod tests {
             (t.bytes_sent, t.bytes_received, t.write_syscalls),
             (0, 0, 0)
         );
+        assert_eq!(t.client_hello_bytes, None);
         assert!(t.failure_reason.is_some());
         assert_eq!(t.failure_kind, Some(FailureKind::TcpConnect));
         Ok(())

@@ -45,6 +45,17 @@ pub enum MlmtuError {
     #[error("invalid chunk size: max_chunk_size must be greater than 0")]
     InvalidChunkSize,
 
+    /// The configured repetition count was zero.
+    ///
+    /// A diagnostic matrix must run at least once (`repeat >= 1`).
+    #[error("invalid repeat count: repeat must be at least 1")]
+    InvalidRepeatCount,
+
+    /// Target hostname resolution failed, timed out, or returned no address
+    /// matching the requested IP family.
+    #[error("DNS resolution error: {0}")]
+    DnsResolution(String),
+
     /// The target host is not a valid TLS `server_name` (RFC 6066, Section 3,
     /// as used by RFC 8446, Section 4.4.2.2): neither a DNS name nor an IP
     /// address literal.

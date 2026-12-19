@@ -9,8 +9,10 @@
 //! `X25519MLKEM768` key shares (ML-KEM-768 encapsulation key of 1,184 bytes,
 //! FIPS 203, Section 8).
 //!
-//! The wrapper never inspects or alters payload bytes; it only constrains
-//! how they are handed to the underlying transport and records metrics.
+//! The wrapper never alters payload bytes; it only constrains how they are
+//! handed to the underlying transport, records counters, and passively notes
+//! the wire length of an initial TLS `ClientHello` record (RFC 8446,
+//! Sections 4.1.2 and 5.1) from its 6-byte header.
 
 use std::fmt;
 use std::future::Future;
@@ -42,6 +44,10 @@ pub struct StreamMetrics {
     /// Number of underlying read calls that completed successfully
     /// (`Poll::Ready(Ok(()))`), including zero-byte end-of-stream reads.
     pub read_syscalls: u64,
+    /// Total wire length (`5 + record_length`) of the initial outbound TLS
+    /// `Handshake` record carrying a `ClientHello` (RFC 8446, Sections 4.1.2
+    /// and 5.1), or `None` if no such header was observed on outbound writes.
+    pub client_hello_record_bytes: Option<u64>,
 }
 
 /// Lock-free shared storage for [`StreamMetrics`] counters.
@@ -55,6 +61,9 @@ struct SharedCounters {
     write_syscalls: AtomicU64,
     /// See [`StreamMetrics::read_syscalls`].
     read_syscalls: AtomicU64,
+    /// `0` until a TLS `ClientHello` record header is observed; otherwise
+    /// `5 + record_length`.
+    client_hello_record_bytes: AtomicU64,
 }
 
 /// Adds `n` to `counter`, saturating at [`u64::MAX`].
@@ -84,11 +93,13 @@ impl MetricsHandle {
     /// Each counter is read atomically; the four reads are not a single
     /// atomic transaction, which is irrelevant once the stream is idle.
     pub fn snapshot(&self) -> StreamMetrics {
+        let ch = self.0.client_hello_record_bytes.load(Ordering::Relaxed);
         StreamMetrics {
             bytes_written: self.0.bytes_written.load(Ordering::Relaxed),
             bytes_read: self.0.bytes_read.load(Ordering::Relaxed),
             write_syscalls: self.0.write_syscalls.load(Ordering::Relaxed),
             read_syscalls: self.0.read_syscalls.load(Ordering::Relaxed),
+            client_hello_record_bytes: (ch > 0).then_some(ch),
         }
     }
 }
@@ -116,6 +127,11 @@ pub struct FragmentedStream<S> {
     pending_delay: Option<Pin<Box<Sleep>>>,
     /// Accumulated I/O counters, shared with every [`MetricsHandle`].
     counters: Arc<SharedCounters>,
+    /// First 6 outbound bytes observed, used to parse an initial TLS
+    /// `ClientHello` record header even when writes are segmented below 6 B.
+    outbound_prefix: [u8; 6],
+    /// Number of valid bytes stored in `outbound_prefix` (`0..=6`).
+    outbound_prefix_len: usize,
 }
 
 impl<S> FragmentedStream<S>
@@ -142,6 +158,8 @@ where
             inter_chunk_delay,
             pending_delay: None,
             counters: Arc::new(SharedCounters::default()),
+            outbound_prefix: [0; 6],
+            outbound_prefix_len: 0,
         })
     }
 
@@ -204,6 +222,22 @@ fn to_u64(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
+/// Parses a 6-byte TLS record + handshake type prefix.
+///
+/// Per RFC 8446 Section 5.1 & 4.1.2, a `ClientHello` record starts with:
+/// - `0x16` (`ContentType::Handshake`)
+/// - `0x03`, `0x00..=0x03` (`legacy_record_version`)
+/// - 2-byte big-endian `length` (`<= 16,384` bytes)
+/// - `0x01` (`HandshakeType::ClientHello`)
+fn parse_client_hello_record_bytes(prefix: &[u8; 6]) -> Option<u64> {
+    if prefix[0] == 0x16 && prefix[1] == 0x03 && prefix[2] <= 0x03 && prefix[5] == 0x01 {
+        let fragment_len = u64::from(u16::from_be_bytes([prefix[3], prefix[4]]));
+        Some(5 + fragment_len)
+    } else {
+        None
+    }
+}
+
 impl<S> AsyncWrite for FragmentedStream<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -239,6 +273,27 @@ where
                 if written > 0 {
                     saturating_add(&this.counters.write_syscalls, 1);
                     saturating_add(&this.counters.bytes_written, to_u64(written));
+                    if this.outbound_prefix_len < this.outbound_prefix.len() {
+                        let remaining = this.outbound_prefix.len() - this.outbound_prefix_len;
+                        let take = written.min(remaining);
+                        if let (Some(src), Some(dst)) = (
+                            chunk.get(..take),
+                            this.outbound_prefix
+                                .get_mut(this.outbound_prefix_len..this.outbound_prefix_len + take),
+                        ) {
+                            dst.copy_from_slice(src);
+                            this.outbound_prefix_len += take;
+                            if this.outbound_prefix_len == this.outbound_prefix.len() {
+                                if let Some(record_bytes) =
+                                    parse_client_hello_record_bytes(&this.outbound_prefix)
+                                {
+                                    this.counters
+                                        .client_hello_record_bytes
+                                        .store(record_bytes, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
                     if let Some(d) = this.inter_chunk_delay {
                         this.pending_delay = Some(Box::pin(tokio::time::sleep(d)));
                     }
@@ -442,6 +497,19 @@ mod tests {
         let m = handle.snapshot();
         assert_eq!(m.bytes_written, 35);
         assert_eq!(m.write_syscalls, 4);
+        assert_eq!(m.client_hello_record_bytes, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parses_client_hello_record_bytes_even_at_one_byte_chunks() -> anyhow::Result<()> {
+        // Synthetic TLS 1.3 ClientHello record header: 0x16 0x03 0x01 <len=1422> 0x01 ...
+        let mut fake_hello = vec![0x16, 0x03, 0x01, 0x05, 0x8E, 0x01];
+        fake_hello.extend_from_slice(&[0xAA; 10]);
+
+        let (received, m) = roundtrip(&fake_hello, 1, None).await?;
+        assert_eq!(received, fake_hello);
+        assert_eq!(m.client_hello_record_bytes, Some(5 + 0x058E));
         Ok(())
     }
 }

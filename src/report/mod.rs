@@ -1,8 +1,10 @@
-//! Diagnostic probe matrix and report rendering.
+//! Diagnostic probe matrix, multi-run consensus, chunk-size sweep, and
+//! report rendering.
 //!
 //! [`run_probe_matrix`] runs four sequential TLS 1.3 handshakes (RFC 8446)
-//! against one endpoint and derives a deterministic [`DiagnosticVerdict`]
-//! strictly from what those handshakes observed:
+//! against one endpoint (optionally repeated `repeat` times for consensus)
+//! and derives a deterministic [`DiagnosticVerdict`] strictly from what
+//! those handshakes observed:
 //!
 //! 1. `baseline_classic`: `X25519` only (RFC 8446, Section 4.2.7),
 //!    unsegmented. Small `ClientHello`.
@@ -17,6 +19,10 @@
 //! Probe 4 separates "the server does not support ML-KEM" (it completes
 //! with `X25519`) from "the path drops large `ClientHello` messages" (it
 //! fails without a TLS alert, exactly like probe 2).
+//!
+//! When `sweep` is enabled and the unsegmented hybrid handshake succeeds,
+//! [`run_probe_matrix`] additionally sweeps descending TCP write caps and
+//! binary-searches any transition to pinpoint the breaking chunk threshold.
 //!
 //! The report can be rendered as a table ([`ProbeMatrixReport::render_table`])
 //! or serialised to JSON through its [`serde::Serialize`] implementation.
@@ -37,6 +43,12 @@ use crate::MlmtuError;
 const HYBRID_GROUP: &str = "X25519MLKEM768";
 /// IANA name of the classic group (RFC 8446, Section 4.2.7).
 const CLASSIC_GROUP: &str = "X25519";
+/// Canonical descending TCP write caps probed during `--sweep`.
+const CANONICAL_SWEEP_CHUNKS: [usize; 7] = [1400, 1200, 1024, 768, 512, 256, 128];
+/// Stop binary search once `pass_hi - fail_lo <= SWEEP_TOLERANCE_BYTES`.
+const SWEEP_TOLERANCE_BYTES: usize = 16;
+/// Hard upper bound on binary search iterations during a sweep.
+const MAX_BINARY_SEARCH_STEPS: usize = 8;
 
 /// Deterministic diagnosis derived only from the four matrix handshakes.
 ///
@@ -68,9 +80,10 @@ pub enum DiagnosticVerdict {
     /// (endpoint down, port closed, certificate rejected, or timeout).
     EndpointUnreachableOrTlsError,
     /// The observations contradict each other (e.g. the segmented hybrid
-    /// handshake succeeded while the unsegmented one failed, or the server
+    /// handshake succeeded while the unsegmented one failed, the server
     /// alerted on the hybrid offer while the browser-style offer failed
-    /// silently). No stable conclusion is supported; re-run the matrix.
+    /// silently, or repeated runs disagreed). No stable conclusion is
+    /// supported; re-run the matrix.
     Inconclusive,
 }
 
@@ -151,6 +164,33 @@ fn silent_failure(t: &HandshakeTelemetry) -> bool {
             .is_some_and(FailureKind::is_silent_transport_failure)
 }
 
+/// One segmented hybrid probe executed during a chunk-size sweep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SweepStep {
+    /// TCP write cap, in bytes, used for this probe.
+    pub chunk_size: usize,
+    /// Wire telemetry recorded for this probe.
+    pub telemetry: HandshakeTelemetry,
+}
+
+/// Results of an automatic TCP write-cap threshold sweep (`--sweep`).
+///
+/// The sweep probes descending canonical chunk caps (`1400, 1200, 1024, 768,
+/// 512, 256, 128` bytes) and, upon encountering a failure, binary-searches
+/// the interval between the lowest passing cap and highest failing cap down
+/// to a 16-byte window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SweepReport {
+    /// Ordered sequence of segmented hybrid probes executed.
+    pub steps: Vec<SweepStep>,
+    /// Smallest tested chunk size that successfully negotiated
+    /// `X25519MLKEM768`, if any.
+    pub min_passing_chunk_bytes: Option<usize>,
+    /// Largest tested chunk size that failed to negotiate `X25519MLKEM768`,
+    /// if any.
+    pub max_failing_chunk_bytes: Option<usize>,
+}
+
 /// Input parameters of [`run_probe_matrix`].
 #[derive(Debug, Clone)]
 pub struct ProbeMatrixConfig {
@@ -161,13 +201,20 @@ pub struct ProbeMatrixConfig {
     /// Maximum bytes per TCP write in the segmented hybrid probe. Must be
     /// greater than `0`.
     pub mtu_chunk_size: usize,
-    /// Optional pause between segments, applied to the segmented probe only.
+    /// Optional pause between segments, applied to segmented probes only.
     pub inter_chunk_delay: Option<Duration>,
     /// Per-probe deadline covering TCP connect and TLS handshake.
     pub timeout: Duration,
     /// Skips certificate chain validation (see
     /// [`crate::tls::NoCertVerification`]).
     pub allow_invalid_certs: bool,
+    /// Number of complete matrix repetitions to run for verdict consensus
+    /// (`>= 1`). When `> 1`, any disagreement across repetitions yields
+    /// [`DiagnosticVerdict::Inconclusive`].
+    pub repeat: usize,
+    /// When `true` and the unsegmented hybrid handshake succeeds, run a
+    /// descending chunk-size sweep with binary-search threshold refinement.
+    pub sweep: bool,
 }
 
 /// Results of the four-handshake diagnostic matrix.
@@ -181,32 +228,47 @@ pub struct ProbeMatrixReport {
     pub target_addr: String,
     /// TCP write cap, in bytes, used by `hybrid_pqc_fragmented`.
     pub mtu_chunk_size: usize,
-    /// `X25519` probe without artificial segmentation.
+    /// Number of complete matrix runs executed (`>= 1`).
+    pub runs: usize,
+    /// `true` if every repetition produced the same [`DiagnosticVerdict`].
+    pub verdict_consistent: bool,
+    /// Per-run verdicts in execution order (length equals `runs`).
+    pub run_verdicts: Vec<DiagnosticVerdict>,
+    /// `X25519` probe without artificial segmentation (from the final run).
     pub baseline_classic: HandshakeTelemetry,
-    /// `X25519MLKEM768` probe without artificial segmentation.
+    /// `X25519MLKEM768` probe without artificial segmentation (from the final
+    /// run).
     pub hybrid_pqc_full: HandshakeTelemetry,
-    /// `X25519MLKEM768` probe with `max_chunk_size = Some(mtu_chunk_size)`.
+    /// `X25519MLKEM768` probe with `max_chunk_size = Some(mtu_chunk_size)`
+    /// (from the final run).
     pub hybrid_pqc_fragmented: HandshakeTelemetry,
     /// Browser-style `X25519MLKEM768` + `X25519` probe without artificial
-    /// segmentation.
+    /// segmentation (from the final run).
     pub browser_like_fallback: HandshakeTelemetry,
-    /// `hybrid_pqc_full.bytes_sent - baseline_classic.bytes_sent`, computed
-    /// with saturating arithmetic. When both handshakes succeed this is the
-    /// extra client handshake bytes, dominated by the 1,184-byte ML-KEM-768
-    /// encapsulation key in the `ClientHello` `key_share` (FIPS 203).
+    /// Exact `ClientHello` TLS record overhead (`hybrid - classic`) when
+    /// both `ClientHello` headers were observed, otherwise falls back to
+    /// `hybrid_pqc_full.bytes_sent - baseline_classic.bytes_sent`. Dominated
+    /// by the 1,184-byte ML-KEM-768 encapsulation key (FIPS 203).
     pub client_hello_overhead_bytes: i64,
-    /// Deterministic diagnosis.
+    /// Deterministic diagnosis (or [`DiagnosticVerdict::Inconclusive`] if
+    /// repeated runs disagreed).
     pub verdict: DiagnosticVerdict,
-    /// One- to two-sentence explanation citing the observed counters.
+    /// Concise explanation citing the observed counters.
     pub verdict_summary: String,
+    /// Optional chunk-size threshold sweep results (`None` unless `sweep`
+    /// was enabled and the unsegmented hybrid handshake succeeded).
+    pub sweep: Option<SweepReport>,
 }
 
-/// Runs the four probes sequentially and builds a [`ProbeMatrixReport`].
+/// Runs the diagnostic matrix (`config.repeat` times) and optional chunk
+/// sweep, returning a [`ProbeMatrixReport`].
 ///
 /// # Errors
 ///
 /// * [`MlmtuError::InvalidChunkSize`] if `mtu_chunk_size == 0` (checked
 ///   before any probe runs).
+/// * [`MlmtuError::InvalidRepeatCount`] if `repeat == 0` (checked before
+///   any probe runs).
 /// * Any configuration error from [`execute_tls_probe`]
 ///   ([`MlmtuError::InvalidServerName`], [`MlmtuError::TlsConfig`],
 ///   [`MlmtuError::Io`]). Network failures are not errors; they are
@@ -215,7 +277,11 @@ pub async fn run_probe_matrix(config: ProbeMatrixConfig) -> Result<ProbeMatrixRe
     if config.mtu_chunk_size == 0 {
         return Err(MlmtuError::InvalidChunkSize);
     }
-    let probe = |profile, max_chunk_size, inter_chunk_delay| ProbeConfig {
+    if config.repeat == 0 {
+        return Err(MlmtuError::InvalidRepeatCount);
+    }
+
+    let make_probe = |profile, max_chunk_size, inter_chunk_delay| ProbeConfig {
         target_host: config.target_host.clone(),
         target_addr: config.target_addr.clone(),
         profile,
@@ -225,34 +291,136 @@ pub async fn run_probe_matrix(config: ProbeMatrixConfig) -> Result<ProbeMatrixRe
         allow_invalid_certs: config.allow_invalid_certs,
     };
 
-    let baseline_classic =
-        execute_tls_probe(probe(KeyExchangeProfile::ClassicX25519, None, None)).await?;
-    let hybrid_pqc_full =
-        execute_tls_probe(probe(KeyExchangeProfile::HybridX25519MlKem768, None, None)).await?;
-    let hybrid_pqc_fragmented = execute_tls_probe(probe(
-        KeyExchangeProfile::HybridX25519MlKem768,
-        Some(config.mtu_chunk_size),
-        config.inter_chunk_delay,
-    ))
-    .await?;
-    let browser_like_fallback = execute_tls_probe(probe(
-        KeyExchangeProfile::BrowserLikeHybridWithFallback,
-        None,
-        None,
-    ))
-    .await?;
+    let mut reports = Vec::with_capacity(config.repeat);
+    for _ in 0..config.repeat {
+        let baseline_classic =
+            execute_tls_probe(make_probe(KeyExchangeProfile::ClassicX25519, None, None)).await?;
+        let hybrid_pqc_full = execute_tls_probe(make_probe(
+            KeyExchangeProfile::HybridX25519MlKem768,
+            None,
+            None,
+        ))
+        .await?;
+        let hybrid_pqc_fragmented = execute_tls_probe(make_probe(
+            KeyExchangeProfile::HybridX25519MlKem768,
+            Some(config.mtu_chunk_size),
+            config.inter_chunk_delay,
+        ))
+        .await?;
+        let browser_like_fallback = execute_tls_probe(make_probe(
+            KeyExchangeProfile::BrowserLikeHybridWithFallback,
+            None,
+            None,
+        ))
+        .await?;
 
-    Ok(ProbeMatrixReport::from_probes(
-        config.target_host,
-        config.target_addr,
-        config.mtu_chunk_size,
-        [
-            baseline_classic,
-            hybrid_pqc_full,
-            hybrid_pqc_fragmented,
-            browser_like_fallback,
-        ],
-    ))
+        reports.push(ProbeMatrixReport::from_probes(
+            config.target_host.clone(),
+            config.target_addr.clone(),
+            config.mtu_chunk_size,
+            [
+                baseline_classic,
+                hybrid_pqc_full,
+                hybrid_pqc_fragmented,
+                browser_like_fallback,
+            ],
+        ));
+    }
+
+    let mut report = ProbeMatrixReport::combine_runs(reports)?;
+
+    if config.sweep
+        && report.verdict_consistent
+        && negotiated(&report.hybrid_pqc_full, HYBRID_GROUP)
+    {
+        report.sweep = Some(
+            run_chunk_sweep(
+                &config,
+                report.hybrid_pqc_full.client_hello_bytes,
+                &make_probe,
+            )
+            .await?,
+        );
+    }
+
+    Ok(report)
+}
+
+/// Sweeps descending canonical chunk caps and binary-searches any pass/fail
+/// transition to pinpoint the breaking TCP write size.
+async fn run_chunk_sweep<F>(
+    config: &ProbeMatrixConfig,
+    full_client_hello_bytes: Option<u64>,
+    make_probe: &F,
+) -> Result<SweepReport, MlmtuError>
+where
+    F: Fn(KeyExchangeProfile, Option<usize>, Option<Duration>) -> ProbeConfig,
+{
+    let mut steps = Vec::new();
+    let mut min_passing: Option<usize> = None;
+    let mut max_failing: Option<usize> = None;
+    let mut upper_pass: usize = full_client_hello_bytes
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(1600)
+        .max(1401);
+
+    for chunk in CANONICAL_SWEEP_CHUNKS {
+        let telemetry = execute_tls_probe(make_probe(
+            KeyExchangeProfile::HybridX25519MlKem768,
+            Some(chunk),
+            config.inter_chunk_delay,
+        ))
+        .await?;
+        let ok = negotiated(&telemetry, HYBRID_GROUP);
+        steps.push(SweepStep {
+            chunk_size: chunk,
+            telemetry,
+        });
+        if ok {
+            min_passing = Some(min_passing.map_or(chunk, |p| p.min(chunk)));
+            upper_pass = chunk;
+        } else {
+            max_failing = Some(max_failing.map_or(chunk, |f| f.max(chunk)));
+            break;
+        }
+    }
+
+    if let Some(mut fail_lo) = max_failing {
+        let mut pass_hi = upper_pass;
+        for _ in 0..MAX_BINARY_SEARCH_STEPS {
+            if pass_hi.saturating_sub(fail_lo) <= SWEEP_TOLERANCE_BYTES {
+                break;
+            }
+            let mid = fail_lo + (pass_hi - fail_lo) / 2;
+            if mid <= fail_lo || mid >= pass_hi {
+                break;
+            }
+            let telemetry = execute_tls_probe(make_probe(
+                KeyExchangeProfile::HybridX25519MlKem768,
+                Some(mid),
+                config.inter_chunk_delay,
+            ))
+            .await?;
+            let ok = negotiated(&telemetry, HYBRID_GROUP);
+            steps.push(SweepStep {
+                chunk_size: mid,
+                telemetry,
+            });
+            if ok {
+                min_passing = Some(min_passing.map_or(mid, |p| p.min(mid)));
+                pass_hi = mid;
+            } else {
+                max_failing = Some(max_failing.map_or(mid, |f| f.max(mid)));
+                fail_lo = mid;
+            }
+        }
+    }
+
+    Ok(SweepReport {
+        steps,
+        min_passing_chunk_bytes: min_passing,
+        max_failing_chunk_bytes: max_failing,
+    })
 }
 
 /// Converts a byte counter to `i64`, saturating at [`i64::MAX`].
@@ -288,8 +456,8 @@ fn outcome(t: &HandshakeTelemetry) -> String {
 }
 
 impl ProbeMatrixReport {
-    /// Assembles a report from already-executed probes, computing the
-    /// overhead, verdict and summary.
+    /// Assembles a single-run report from already-executed probes, computing
+    /// the exact `ClientHello` overhead, verdict, and summary.
     ///
     /// `probes` is `[baseline_classic, hybrid_pqc_full,
     /// hybrid_pqc_fragmented, browser_like_fallback]`.
@@ -301,8 +469,14 @@ impl ProbeMatrixReport {
     ) -> Self {
         let [baseline_classic, hybrid_pqc_full, hybrid_pqc_fragmented, browser_like_fallback] =
             probes;
-        let client_hello_overhead_bytes =
-            to_i64(hybrid_pqc_full.bytes_sent).saturating_sub(to_i64(baseline_classic.bytes_sent));
+        let client_hello_overhead_bytes = match (
+            hybrid_pqc_full.client_hello_bytes,
+            baseline_classic.client_hello_bytes,
+        ) {
+            (Some(h), Some(c)) => to_i64(h).saturating_sub(to_i64(c)),
+            _ => to_i64(hybrid_pqc_full.bytes_sent)
+                .saturating_sub(to_i64(baseline_classic.bytes_sent)),
+        };
         let verdict = DiagnosticVerdict::from_evidence(
             &baseline_classic,
             &hybrid_pqc_full,
@@ -318,8 +492,8 @@ impl ProbeMatrixReport {
         let verdict_summary = match verdict {
             DiagnosticVerdict::PqcReadyAndFragmentResilient => format!(
                 "X25519MLKEM768 was negotiated both unsegmented ({} B in {} TCP writes) and \
-                 segmented at {mtu_chunk_size} B ({} B in {} TCP writes). The hybrid handshake \
-                 sent {client_hello_overhead_bytes:+} B relative to the X25519 baseline.",
+                 segmented at {mtu_chunk_size} B ({} B in {} TCP writes). The hybrid ClientHello \
+                 overhead was {client_hello_overhead_bytes:+} B relative to the X25519 baseline.",
                 h.bytes_sent, h.write_syscalls, f.bytes_sent, f.write_syscalls
             ),
             DiagnosticVerdict::MiddleboxFragmentationSuspected => format!(
@@ -370,6 +544,9 @@ impl ProbeMatrixReport {
             target_host,
             target_addr,
             mtu_chunk_size,
+            runs: 1,
+            verdict_consistent: true,
+            run_verdicts: vec![verdict],
             baseline_classic,
             hybrid_pqc_full,
             hybrid_pqc_fragmented,
@@ -377,25 +554,59 @@ impl ProbeMatrixReport {
             client_hello_overhead_bytes,
             verdict,
             verdict_summary,
+            sweep: None,
         }
     }
 
-    /// Renders the matrix as a text table followed by the verdict block.
+    /// Combines one or more repeated matrix runs, enforcing unanimous
+    /// verdict consensus.
     ///
-    /// Columns: test, offered groups, PASS/FAIL, negotiated group, bytes
-    /// sent, TCP write calls (`TCP_NODELAY` enabled), handshake latency in
-    /// milliseconds, failure kind, and failure reason.
+    /// # Errors
+    ///
+    /// Returns [`MlmtuError::InvalidRepeatCount`] if `runs` is empty.
+    pub fn combine_runs(mut runs: Vec<Self>) -> Result<Self, MlmtuError> {
+        let run_verdicts: Vec<DiagnosticVerdict> = runs.iter().map(|r| r.verdict).collect();
+        let Some(mut final_report) = runs.pop() else {
+            return Err(MlmtuError::InvalidRepeatCount);
+        };
+        let consistent = run_verdicts
+            .first()
+            .is_some_and(|first| run_verdicts.iter().all(|v| v == first));
+
+        final_report.runs = run_verdicts.len();
+        final_report.verdict_consistent = consistent;
+        final_report.run_verdicts = run_verdicts;
+
+        if !consistent {
+            final_report.verdict = DiagnosticVerdict::Inconclusive;
+            final_report.verdict_summary = format!(
+                "Verdicts disagreed across {} runs ({:?}); transient packet loss, rate limiting, \
+                 or unstable path behaviour suspected.",
+                final_report.runs, final_report.run_verdicts
+            );
+        }
+        Ok(final_report)
+    }
+
+    /// Renders the matrix as a text table followed by the verdict block and
+    /// optional sweep threshold table.
+    ///
+    /// Columns: test, offered groups, PASS/FAIL, negotiated group,
+    /// `ClientHello` record bytes, total bytes sent, TCP write calls
+    /// (`TCP_NODELAY` enabled), handshake latency in milliseconds, failure
+    /// kind, and failure reason.
     pub fn render_table(&self) -> String {
         let mut table = Table::new();
         table
             .load_preset(UTF8_FULL_CONDENSED)
             .set_content_arrangement(ContentArrangement::Dynamic)
-            .set_width(160)
+            .set_width(170)
             .set_header(vec![
                 "Test",
                 "Offered Groups",
                 "Status",
                 "Negotiated Group",
+                "ClientHello (B)",
                 "Bytes Sent",
                 "TCP Writes",
                 "Latency (ms)",
@@ -403,7 +614,7 @@ impl ProbeMatrixReport {
                 "Failure Reason",
             ]);
 
-        let fragmented_label = format!("Hybrid PQC (segmented {} B)", self.mtu_chunk_size);
+        let fragmented_label = format!("Hybrid PQC ({} B)", self.mtu_chunk_size);
         let rows: [(&str, &HandshakeTelemetry); 4] = [
             ("Classic baseline", &self.baseline_classic),
             ("Hybrid PQC (full)", &self.hybrid_pqc_full),
@@ -416,6 +627,8 @@ impl ProbeMatrixReport {
                 t.profile_requested.offered_groups().to_string(),
                 if t.succeeded { "PASS" } else { "FAIL" }.to_string(),
                 t.negotiated_kx_group.clone().unwrap_or_else(|| "-".into()),
+                t.client_hello_bytes
+                    .map_or_else(|| "-".into(), |b| b.to_string()),
                 t.bytes_sent.to_string(),
                 t.write_syscalls.to_string(),
                 format!("{:.2}", t.handshake_duration_us as f64 / 1000.0),
@@ -426,9 +639,20 @@ impl ProbeMatrixReport {
             ]);
         }
 
-        format!(
-            "mlmtu v{} | target {} ({}) | segmentation cap {} B\n{table}\n\
-             ClientHello overhead (hybrid - classic, client bytes): {:+} B\n\
+        let runs_suffix = if self.runs > 1 {
+            let state = if self.verdict_consistent {
+                "consistent"
+            } else {
+                "inconsistent"
+            };
+            format!(" | runs {} ({state})", self.runs)
+        } else {
+            String::new()
+        };
+
+        let mut out = format!(
+            "mlmtu v{} | target {} ({}) | segmentation cap {} B{runs_suffix}\n{table}\n\
+             ClientHello overhead (hybrid - classic): {:+} B\n\
              Verdict: {}\n{}\n",
             self.tool_version,
             self.target_host,
@@ -437,7 +661,49 @@ impl ProbeMatrixReport {
             self.client_hello_overhead_bytes,
             self.verdict,
             self.verdict_summary
-        )
+        );
+
+        if let Some(sweep) = &self.sweep {
+            let mut sweep_table = Table::new();
+            sweep_table
+                .load_preset(UTF8_FULL_CONDENSED)
+                .set_content_arrangement(ContentArrangement::Dynamic)
+                .set_width(120)
+                .set_header(vec![
+                    "Chunk (B)",
+                    "Status",
+                    "TCP Writes",
+                    "Latency (ms)",
+                    "Failure Kind",
+                ]);
+            for step in &sweep.steps {
+                let t = &step.telemetry;
+                sweep_table.add_row(vec![
+                    step.chunk_size.to_string(),
+                    if t.succeeded { "PASS" } else { "FAIL" }.to_string(),
+                    t.write_syscalls.to_string(),
+                    format!("{:.2}", t.handshake_duration_us as f64 / 1000.0),
+                    t.failure_kind
+                        .as_ref()
+                        .map_or_else(|| "-".into(), ToString::to_string),
+                ]);
+            }
+            let threshold = match (sweep.min_passing_chunk_bytes, sweep.max_failing_chunk_bytes) {
+                (Some(pass), Some(fail)) => {
+                    format!("Breaking threshold: passes at >= {pass} B, fails at <= {fail} B")
+                }
+                (Some(pass), None) => format!("Resilient down to {pass} B (no failures observed)"),
+                (None, Some(fail)) => {
+                    format!("All swept chunk sizes failed (largest failing: {fail} B)")
+                }
+                (None, None) => "No sweep probes executed".to_string(),
+            };
+            out.push_str(&format!(
+                "\nChunk-size sweep:\n{sweep_table}\n{threshold}\n"
+            ));
+        }
+
+        out
     }
 }
 
@@ -468,6 +734,7 @@ mod tests {
             protocol_version: None,
             handshake_duration_us: 1500,
             bytes_sent: 1500,
+            client_hello_bytes: Some(1427),
             bytes_received: 0,
             write_syscalls: 2,
             failure_reason: kind.as_ref().map(|_| "simulated failure".to_string()),
@@ -609,11 +876,55 @@ mod tests {
     }
 
     #[test]
+    fn combine_runs_enforces_consensus() -> anyhow::Result<()> {
+        let pass = ProbeMatrixReport::from_probes(
+            "example.test".into(),
+            "127.0.0.1:443".into(),
+            512,
+            [
+                telemetry(ClassicX25519, Ok(CLASSIC_GROUP)),
+                telemetry(HybridX25519MlKem768, Ok(HYBRID_GROUP)),
+                telemetry(HybridX25519MlKem768, Ok(HYBRID_GROUP)),
+                telemetry(BrowserLikeHybridWithFallback, Ok(HYBRID_GROUP)),
+            ],
+        );
+        let flaky = ProbeMatrixReport::from_probes(
+            "example.test".into(),
+            "127.0.0.1:443".into(),
+            512,
+            [
+                telemetry(ClassicX25519, Ok(CLASSIC_GROUP)),
+                telemetry(HybridX25519MlKem768, Ok(HYBRID_GROUP)),
+                telemetry(HybridX25519MlKem768, Err(FailureKind::Timeout)),
+                telemetry(BrowserLikeHybridWithFallback, Ok(HYBRID_GROUP)),
+            ],
+        );
+
+        let unanimous = ProbeMatrixReport::combine_runs(vec![pass.clone(), pass.clone()])?;
+        assert!(unanimous.verdict_consistent);
+        assert_eq!(unanimous.runs, 2);
+        assert_eq!(unanimous.verdict, PqcReadyAndFragmentResilient);
+
+        let disagreed = ProbeMatrixReport::combine_runs(vec![pass, flaky])?;
+        assert!(!disagreed.verdict_consistent);
+        assert_eq!(disagreed.runs, 2);
+        assert_eq!(disagreed.verdict, Inconclusive);
+        assert_eq!(disagreed.verdict.exit_code(), 1);
+        assert!(disagreed.render_table().contains("runs 2 (inconsistent)"));
+
+        assert!(matches!(
+            ProbeMatrixReport::combine_runs(vec![]),
+            Err(MlmtuError::InvalidRepeatCount)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn overhead_saturates_and_renders() -> anyhow::Result<()> {
         let mut classic = telemetry(ClassicX25519, Ok(CLASSIC_GROUP));
-        classic.bytes_sent = u64::MAX;
+        classic.client_hello_bytes = Some(u64::MAX);
         let mut hybrid = telemetry(HybridX25519MlKem768, Ok(HYBRID_GROUP));
-        hybrid.bytes_sent = 0;
+        hybrid.client_hello_bytes = Some(0);
         let report = ProbeMatrixReport::from_probes(
             "example.test".into(),
             "127.0.0.1:443".into(),
@@ -631,6 +942,7 @@ mod tests {
         let table = report.render_table();
         for needle in [
             "Offered Groups",
+            "ClientHello (B)",
             "TCP Writes",
             "Failure Kind",
             "Browser-style (full)",
@@ -642,6 +954,8 @@ mod tests {
         assert_eq!(json["verdict"], "PqcReadyAndFragmentResilient");
         assert!(json["browser_like_fallback"].is_object());
         assert!(json["baseline_classic"]["failure_kind"].is_null());
+        assert_eq!(json["runs"], 1);
+        assert_eq!(json["verdict_consistent"], true);
         Ok(())
     }
 
@@ -653,6 +967,8 @@ mod tests {
             inter_chunk_delay: delay,
             timeout: Duration::from_secs(5),
             allow_invalid_certs: true,
+            repeat: 1,
+            sweep: false,
         }
     }
 
@@ -721,23 +1037,38 @@ mod tests {
     #[tokio::test]
     async fn verdict_pqc_ready_against_pqc_server() -> anyhow::Result<()> {
         let addr = spawn_tls_server(aws_lc_rs::default_provider()).await?;
-        let r = run_probe_matrix(matrix(addr, None)).await?;
+        let mut cfg = matrix(addr, None);
+        cfg.repeat = 2;
+        cfg.sweep = true;
+        let r = run_probe_matrix(cfg).await?;
         assert_eq!(r.verdict, PqcReadyAndFragmentResilient);
-        assert!(r.client_hello_overhead_bytes >= 1184);
+        assert_eq!(r.runs, 2);
+        assert!(r.verdict_consistent);
+        assert_eq!(r.client_hello_overhead_bytes, 1184);
         assert!(r.hybrid_pqc_fragmented.write_syscalls > r.hybrid_pqc_full.write_syscalls);
         assert_eq!(
             r.browser_like_fallback.negotiated_kx_group.as_deref(),
             Some(HYBRID_GROUP)
         );
+        let sweep = r.sweep.as_ref().expect("sweep report expected");
+        assert_eq!(sweep.min_passing_chunk_bytes, Some(128));
+        assert_eq!(sweep.max_failing_chunk_bytes, None);
+        assert!(r.render_table().contains("Resilient down to 128 B"));
         Ok(())
     }
 
     #[tokio::test]
     async fn verdict_classic_only_against_classic_server() -> anyhow::Result<()> {
         let addr = spawn_tls_server(ClassicX25519.crypto_provider()).await?;
-        let r = run_probe_matrix(matrix(addr, None)).await?;
+        let mut cfg = matrix(addr, None);
+        cfg.sweep = true;
+        let r = run_probe_matrix(cfg).await?;
         assert_eq!(r.verdict, ClassicOnlyNoPqcSupport, "{}", r.verdict_summary);
         assert_eq!(r.verdict.exit_code(), 2);
+        // Exact ClientHello overhead is preserved even when hybrid fails!
+        assert_eq!(r.client_hello_overhead_bytes, 1184);
+        // Sweep is skipped when unsegmented hybrid failed.
+        assert!(r.sweep.is_none());
         assert!(matches!(
             r.hybrid_pqc_full.failure_kind,
             Some(FailureKind::TlsAlert { .. })
@@ -763,17 +1094,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verdict_middlebox_suspected_when_multi_segment_hello_blocked() -> anyhow::Result<()> {
+    async fn verdict_middlebox_suspected_and_sweep_pinpoints_threshold() -> anyhow::Result<()> {
         let upstream = spawn_tls_server(aws_lc_rs::default_provider()).await?;
         let middlebox = spawn_middlebox(upstream, Policy::MaxSegments(2)).await?;
-        // The delay keeps each 256-byte segment in its own read at the proxy.
-        let r = run_probe_matrix(matrix(middlebox, Some(Duration::from_millis(20)))).await?;
+        // The delay keeps each chunk in its own read at the proxy.
+        let mut cfg = matrix(middlebox, Some(Duration::from_millis(20)));
+        cfg.sweep = true;
+        let r = run_probe_matrix(cfg).await?;
 
         assert!(r.hybrid_pqc_full.succeeded, "{:?}", r.hybrid_pqc_full);
         assert!(!r.hybrid_pqc_fragmented.succeeded);
         assert!(r.hybrid_pqc_fragmented.write_syscalls > 2);
         assert_eq!(r.verdict, MiddleboxFragmentationSuspected);
         assert_eq!(r.verdict.exit_code(), 2);
+
+        let sweep = r.sweep.as_ref().expect("sweep expected on pass->fail path");
+        let (Some(pass), Some(fail)) =
+            (sweep.min_passing_chunk_bytes, sweep.max_failing_chunk_bytes)
+        else {
+            anyhow::bail!("expected both pass and fail bounds, got {sweep:?}");
+        };
+        assert!(pass > fail, "pass={pass} fail={fail}");
+        assert!(pass - fail <= SWEEP_TOLERANCE_BYTES);
+        // For ~1,430 B ClientHello with a 2-segment limit, cutoff is ~715 B.
+        assert!((680..=768).contains(&pass), "pass={pass}");
+        assert!(r.render_table().contains("Breaking threshold:"));
         Ok(())
     }
 
@@ -809,13 +1154,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zero_chunk_rejected_before_probing() {
+    async fn invalid_matrix_configs_rejected_before_probing() {
         let addr: SocketAddr = ([127, 0, 0, 1], 9).into();
+
         let mut cfg = matrix(addr, None);
         cfg.mtu_chunk_size = 0;
         assert!(matches!(
             run_probe_matrix(cfg).await,
             Err(MlmtuError::InvalidChunkSize)
+        ));
+
+        let mut cfg = matrix(addr, None);
+        cfg.repeat = 0;
+        assert!(matches!(
+            run_probe_matrix(cfg).await,
+            Err(MlmtuError::InvalidRepeatCount)
         ));
     }
 }

@@ -2,29 +2,30 @@
 
 All notable changes to `mlmtu` are documented in this file.
 
+## [0.3.0] - 2026-12-19
+
+### Added
+- **QUIC / HTTP/3 UDP probe engine (`--proto tcp|quic|both`, `--quic-initial-mtu`):** Integrated `s2n-quic` + `s2n-quic-rustls` backed exclusively by `rustls` + `aws-lc-rs` (zero `ring` dependency on any platform, verified with `cargo tree -e all --target all -i ring`). Uses a typed event subscriber to observe UDP datagrams sent/received, Initial packet splits, QUIC `Retry` packets (RFC 9000 §17.2.5), packet loss, path MTU updates, TTFB, and exact negotiated key exchange groups (`QuicVerdict`).
+- **Server-flight telemetry (TCP):** `FragmentedStream` passively captures the exact inbound `ServerHello` TLS record length (`server_hello_bytes`, RFC 8446 §4.1.3 & §5.1), `read_syscalls`, `time_to_first_server_byte_us`, and `server_hello_overhead_bytes` (`+1088 B` for ML-KEM-768, `+1568 B` for ML-KEM-1024).
+- **Additional native hybrid PQC groups (`--group`):** Added `secp256r1mlkem768` (`0x11EB`, P-256 + ML-KEM-768) and `secp384r1mlkem1024` (`0x11ED`, P-384 + ML-KEM-1024 / CNSA 2.0) alongside default `x25519mlkem768` (`0x11EC`).
+- **Concurrent batch auditing (`--file targets.txt --concurrency N`):** Bounded `tokio::sync::Semaphore` scanner supporting `host`, `host:port`, `[ipv6]:port`, and comments while preserving input order in `BatchReport`.
+- **Historical regression diffing (`mlmtu diff <before.json> <after.json>`):** Compares TCP, QUIC, dual-proto, or batch JSON snapshots and exits `2` on verdict degradation or worsened `--sweep` segmentation thresholds.
+- **SARIF 2.1.0 output (`--format sarif`):** Zero-dependency OASIS SARIF 2.1.0 emitter (`MLMTU001`–`MLMTU007`) for GitHub Code Scanning integration.
+- **Distribution:** Added multi-stage `Dockerfile` (`gcr.io/distroless/cc-debian12:nonroot`) and composite GitHub Action (`action.yml`) with `SHA256SUMS` verification.
+- **Expanded test suite (54 tests):** Added deterministic local tests for QUIC PQC/classic/blackhole, P-256 & P-384 hybrid groups, `ServerHello`/TTFB telemetry, batch scanning, regression diffing, SARIF output, and full CLI E2E integration.
+
+### Changed
+- `HandshakeTelemetry` adds `server_hello_bytes`, `read_syscalls`, and `time_to_first_server_byte_us` (with `#[serde(default)]` for backwards-compatible deserialization of `v0.2.0` JSON snapshots in `mlmtu diff`).
+- `ProbeMatrixReport` adds `hybrid_group` and `server_hello_overhead_bytes`.
+- MSRV updated to Rust `1.92+` (required by `s2n-quic 1.89`).
+- Preserved 100% backwards compatibility for all existing CLI flags (`--target`, `--port`, `--mtu-chunk`, `--repeat`, `--sweep`, `-4`/`-6`, `--json`) and exit codes (`0`/`2`/`1`).
+
 ## [0.2.0] - 2026-12-19
 
 ### Added
-- **Typed failure classification (`FailureKind`):** Every failed probe classifies its transport or TLS cause (`TcpConnect`, `Timeout`, `TlsAlert { alert }`, `PeerReset`, `PeerEof`, `CertificateRejected`, `Other`) by inspecting `rustls::Error` and `std::io::ErrorKind`, rather than treating all failures as opaque strings.
-- **Browser-style 4th probe (`KeyExchangeProfile::BrowserLikeHybridWithFallback`):** Offers `[X25519MLKEM768, X25519]` in a single large `ClientHello` (matching modern Chrome/Firefox defaults). Separates servers lacking ML-KEM support (which negotiate `X25519`) from middleboxes that drop or stall large `ClientHello` flights.
-- **New verdict `DiagnosticVerdict::LargeClientHelloBlocked` (exit code `2`):** Emitted when the classic baseline succeeds while both hybrid-sized offers fail silently without any TLS alert (`PeerReset`, `PeerEof`, or `Timeout`).
-- **Exact `ClientHello` wire measurement (`client_hello_bytes`):** `FragmentedStream` passively inspects the initial 6-byte TLS record header (RFC 8446, Sections 4.1.2 & 5.1) without altering payload bytes, recording the exact `ClientHello` record size (even at 1-byte fragmentation and on failed handshakes where `Finished` is never sent).
-- **Multi-run consensus (`--repeat <N>`):** Repeats the full matrix `N` times (`>= 1`) and requires unanimous verdict agreement; disagreement yields `Inconclusive` (exit code `1`) with per-run `run_verdicts` and `verdict_consistent: false`.
-- **Automatic chunk-size threshold sweep (`--sweep`):** Probes descending canonical write caps (`1400, 1200, 1024, 768, 512, 256, 128` B) and binary-searches any pass/fail transition down to a 16-byte window to pinpoint `min_passing_chunk_bytes` and `max_failing_chunk_bytes`.
-- **IP family filtering (`-4`/`--ipv4`, `-6`/`--ipv6`):** Explicit IPv4 or IPv6 path selection via `mlmtu::net::resolve_target` and `IpFamily`.
-- **CLI end-to-end integration tests (`tests/cli_e2e.rs`):** 6 E2E tests verifying exit codes `0`/`2`/`1`, JSON & table output, `--repeat`, `--sweep`, `-4`, `-6` (IPv6 loopback), and invalid flag rejection (41 tests total).
-
-### Changed
-- **Breaking (library API & `--json` schema):**
-  - `StreamMetrics` adds `client_hello_record_bytes: Option<u64>`.
-  - `HandshakeTelemetry` adds `client_hello_bytes: Option<u64>` and `failure_kind: Option<FailureKind>`.
-  - `ProbeMatrixConfig` adds `repeat: usize` and `sweep: bool`.
-  - `ProbeMatrixReport` adds `runs`, `verdict_consistent`, `run_verdicts`, `browser_like_fallback`, and `sweep: Option<SweepReport>`.
-  - `ProbeMatrixReport::from_probes` accepts `[HandshakeTelemetry; 4]`.
-  - `DiagnosticVerdict::from_evidence` takes four `HandshakeTelemetry` references.
-- **Table clarity:** Renamed `Offered Group` → `Offered Groups`, `TCP Segments` → `TCP Writes`, and added `ClientHello (B)` and `Failure Kind` columns.
+- Typed failure classification (`FailureKind`), browser-style 4th probe (`BrowserLikeHybridWithFallback`), `LargeClientHelloBlocked` verdict, exact `ClientHello` wire sizing, `--repeat <N>` consensus, `--sweep` threshold search, `-4`/`-6` IP family filtering, and CLI E2E tests (41 tests).
 
 ## [0.1.0] - 2026-12-16
 
 ### Added
-- Initial release: `FragmentedStream` async TCP write segmenter with lock-free `MetricsHandle`, `rustls` + `aws-lc-rs` TLS 1.3 probe engine (`X25519`, `X25519MLKEM768`), 3-probe diagnostic matrix, table and `--json` output, and multi-platform GitHub Releases with `SHA256SUMS`.
+- Initial release: `FragmentedStream` async TCP write segmenter, `rustls` + `aws-lc-rs` TLS 1.3 probe engine (`X25519`, `X25519MLKEM768`), 3-probe diagnostic matrix, table and `--json` output, and multi-platform GitHub Releases with `SHA256SUMS`.

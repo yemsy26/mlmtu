@@ -27,21 +27,119 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{aws_lc_rs, CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::net::{FragmentedStream, StreamMetrics};
 use crate::MlmtuError;
 
+/// Hybrid post-quantum key exchange group family supported natively by
+/// `rustls` + `aws-lc-rs` (draft-ietf-tls-ecdhe-mlkem; ML-KEM per FIPS 203).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HybridGroup {
+    /// `X25519MLKEM768` (IANA `0x11EC`): X25519 (32 B) + ML-KEM-768
+    /// (1,184 B client / 1,088 B server). Classic fallback: `X25519` (`0x001D`).
+    #[default]
+    X25519MlKem768,
+    /// `secp256r1MLKEM768` (IANA `0x11EB`): P-256 (65 B) + ML-KEM-768
+    /// (1,184 B client / 1,088 B server). Classic fallback: `secp256r1` (`0x0017`).
+    SecP256r1MlKem768,
+    /// `secp384r1MLKEM1024` (IANA `0x11ED`, NIST Level 5 / CNSA 2.0): P-384
+    /// (97 B) + ML-KEM-1024 (1,568 B client / 1,568 B server). Classic
+    /// fallback: `secp384r1` (`0x0018`).
+    SecP384r1MlKem1024,
+}
+
+impl HybridGroup {
+    /// Returns the IANA `NamedGroup` code point for the hybrid group.
+    pub fn iana_code_point(self) -> u16 {
+        match self {
+            Self::X25519MlKem768 => 0x11EC,
+            Self::SecP256r1MlKem768 => 0x11EB,
+            Self::SecP384r1MlKem1024 => 0x11ED,
+        }
+    }
+
+    /// Returns the exact `rustls::NamedGroup` debug/registry name for the
+    /// hybrid group.
+    pub fn hybrid_iana_name(self) -> &'static str {
+        match self {
+            Self::X25519MlKem768 => "X25519MLKEM768",
+            Self::SecP256r1MlKem768 => "secp256r1MLKEM768",
+            Self::SecP384r1MlKem1024 => "secp384r1MLKEM1024",
+        }
+    }
+
+    /// Returns the exact `rustls::NamedGroup` debug/registry name for the
+    /// paired classical ECDHE group.
+    pub fn classic_iana_name(self) -> &'static str {
+        match self {
+            Self::X25519MlKem768 => "X25519",
+            Self::SecP256r1MlKem768 => "secp256r1",
+            Self::SecP384r1MlKem1024 => "secp384r1",
+        }
+    }
+
+    /// Returns the paired classic-only [`KeyExchangeProfile`].
+    pub fn classic_profile(self) -> KeyExchangeProfile {
+        match self {
+            Self::X25519MlKem768 => KeyExchangeProfile::ClassicX25519,
+            Self::SecP256r1MlKem768 => KeyExchangeProfile::ClassicSecP256r1,
+            Self::SecP384r1MlKem1024 => KeyExchangeProfile::ClassicSecP384r1,
+        }
+    }
+
+    /// Returns the hybrid-only [`KeyExchangeProfile`].
+    pub fn hybrid_profile(self) -> KeyExchangeProfile {
+        match self {
+            Self::X25519MlKem768 => KeyExchangeProfile::HybridX25519MlKem768,
+            Self::SecP256r1MlKem768 => KeyExchangeProfile::HybridSecP256r1MlKem768,
+            Self::SecP384r1MlKem1024 => KeyExchangeProfile::HybridSecP384r1MlKem1024,
+        }
+    }
+
+    /// Returns the browser-style `[hybrid, classic]` fallback
+    /// [`KeyExchangeProfile`].
+    pub fn browser_like_profile(self) -> KeyExchangeProfile {
+        match self {
+            Self::X25519MlKem768 => KeyExchangeProfile::BrowserLikeHybridWithFallback,
+            Self::SecP256r1MlKem768 => KeyExchangeProfile::BrowserLikeSecP256r1MlKem768,
+            Self::SecP384r1MlKem1024 => KeyExchangeProfile::BrowserLikeSecP384r1MlKem1024,
+        }
+    }
+
+    /// Returns the ML-KEM encapsulation key size in bytes (FIPS 203, Table 3).
+    pub fn mlkem_encap_key_bytes(self) -> u64 {
+        match self {
+            Self::X25519MlKem768 | Self::SecP256r1MlKem768 => 1184,
+            Self::SecP384r1MlKem1024 => 1568,
+        }
+    }
+
+    /// Returns the ML-KEM ciphertext size in bytes (FIPS 203, Table 3).
+    pub fn mlkem_ciphertext_bytes(self) -> u64 {
+        match self {
+            Self::X25519MlKem768 | Self::SecP256r1MlKem768 => 1088,
+            Self::SecP384r1MlKem1024 => 1568,
+        }
+    }
+}
+
+impl fmt::Display for HybridGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.hybrid_iana_name())
+    }
+}
+
 /// Key exchange groups offered by the probe in the `supported_groups` and
 /// `key_share` extensions of the `ClientHello` (RFC 8446, Sections 4.2.7
 /// and 4.2.8).
 ///
 /// The single-group profiles force the server to either accept that group
-/// or abort the handshake; [`Self::BrowserLikeHybridWithFallback`] lets a
-/// server without ML-KEM support fall back to `X25519`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+/// or abort the handshake; the browser-like fallback profiles let a server
+/// without ML-KEM support fall back to the paired classical ECDHE group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum KeyExchangeProfile {
     /// Classic elliptic-curve Diffie-Hellman over Curve25519
     /// (IANA `NamedGroup` `0x001D`, RFC 8446, Section 4.2.7; RFC 7748).
@@ -58,6 +156,20 @@ pub enum KeyExchangeProfile {
     /// without ML-KEM support can still complete the handshake with
     /// `X25519`, directly or via `HelloRetryRequest` (Section 4.1.4).
     BrowserLikeHybridWithFallback,
+    /// Classic NIST P-256 ECDHE (`secp256r1`, IANA `0x0017`, RFC 8446 §4.2.7).
+    ClassicSecP256r1,
+    /// Hybrid P-256 + ML-KEM-768 (`secp256r1MLKEM768`, IANA `0x11EB`,
+    /// draft-ietf-tls-ecdhe-mlkem; FIPS 203). Client share: 1,249 bytes.
+    HybridSecP256r1MlKem768,
+    /// Browser-style `[secp256r1MLKEM768, secp256r1]` offer with fallback.
+    BrowserLikeSecP256r1MlKem768,
+    /// Classic NIST P-384 ECDHE (`secp384r1`, IANA `0x0018`, RFC 8446 §4.2.7).
+    ClassicSecP384r1,
+    /// Hybrid P-384 + ML-KEM-1024 (`secp384r1MLKEM1024`, IANA `0x11ED`,
+    /// draft-ietf-tls-ecdhe-mlkem; FIPS 203). Client share: 1,665 bytes.
+    HybridSecP384r1MlKem1024,
+    /// Browser-style `[secp384r1MLKEM1024, secp384r1]` offer with fallback.
+    BrowserLikeSecP384r1MlKem1024,
 }
 
 impl KeyExchangeProfile {
@@ -67,6 +179,10 @@ impl KeyExchangeProfile {
         match self {
             Self::ClassicX25519 => 0x001D,
             Self::HybridX25519MlKem768 | Self::BrowserLikeHybridWithFallback => 0x11EC,
+            Self::ClassicSecP256r1 => 0x0017,
+            Self::HybridSecP256r1MlKem768 | Self::BrowserLikeSecP256r1MlKem768 => 0x11EB,
+            Self::ClassicSecP384r1 => 0x0018,
+            Self::HybridSecP384r1MlKem1024 | Self::BrowserLikeSecP384r1MlKem1024 => 0x11ED,
         }
     }
 
@@ -76,6 +192,14 @@ impl KeyExchangeProfile {
         match self {
             Self::ClassicX25519 => "X25519",
             Self::HybridX25519MlKem768 | Self::BrowserLikeHybridWithFallback => "X25519MLKEM768",
+            Self::ClassicSecP256r1 => "secp256r1",
+            Self::HybridSecP256r1MlKem768 | Self::BrowserLikeSecP256r1MlKem768 => {
+                "secp256r1MLKEM768"
+            }
+            Self::ClassicSecP384r1 => "secp384r1",
+            Self::HybridSecP384r1MlKem1024 | Self::BrowserLikeSecP384r1MlKem1024 => {
+                "secp384r1MLKEM1024"
+            }
         }
     }
 
@@ -86,6 +210,12 @@ impl KeyExchangeProfile {
             Self::ClassicX25519 => "X25519",
             Self::HybridX25519MlKem768 => "X25519MLKEM768",
             Self::BrowserLikeHybridWithFallback => "X25519MLKEM768, X25519",
+            Self::ClassicSecP256r1 => "secp256r1",
+            Self::HybridSecP256r1MlKem768 => "secp256r1MLKEM768",
+            Self::BrowserLikeSecP256r1MlKem768 => "secp256r1MLKEM768, secp256r1",
+            Self::ClassicSecP384r1 => "secp384r1",
+            Self::HybridSecP384r1MlKem1024 => "secp384r1MLKEM1024",
+            Self::BrowserLikeSecP384r1MlKem1024 => "secp384r1MLKEM1024, secp384r1",
         }
     }
 
@@ -101,6 +231,18 @@ impl KeyExchangeProfile {
             Self::BrowserLikeHybridWithFallback => vec![
                 aws_lc_rs::kx_group::X25519MLKEM768,
                 aws_lc_rs::kx_group::X25519,
+            ],
+            Self::ClassicSecP256r1 => vec![aws_lc_rs::kx_group::SECP256R1],
+            Self::HybridSecP256r1MlKem768 => vec![aws_lc_rs::kx_group::SECP256R1MLKEM768],
+            Self::BrowserLikeSecP256r1MlKem768 => vec![
+                aws_lc_rs::kx_group::SECP256R1MLKEM768,
+                aws_lc_rs::kx_group::SECP256R1,
+            ],
+            Self::ClassicSecP384r1 => vec![aws_lc_rs::kx_group::SECP384R1],
+            Self::HybridSecP384r1MlKem1024 => vec![aws_lc_rs::kx_group::SECP384R1MLKEM1024],
+            Self::BrowserLikeSecP384r1MlKem1024 => vec![
+                aws_lc_rs::kx_group::SECP384R1MLKEM1024,
+                aws_lc_rs::kx_group::SECP384R1,
             ],
         };
         CryptoProvider {
@@ -123,7 +265,7 @@ impl fmt::Display for KeyExchangeProfile {
 /// `ClientHello` reached a TLS endpoint that parsed and rejected it, whereas
 /// a reset, premature EOF or timeout without any alert is consistent with a
 /// path element discarding or truncating the flight.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum FailureKind {
     /// The TCP connection could not be established (e.g. refused, unroutable).
@@ -218,7 +360,7 @@ pub struct ProbeConfig {
 }
 
 /// Outcome and wire-level measurements of a single TLS 1.3 handshake probe.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandshakeTelemetry {
     /// Key exchange profile offered in the `ClientHello`.
     pub profile_requested: KeyExchangeProfile,
@@ -242,16 +384,33 @@ pub struct HandshakeTelemetry {
     /// `ClientHello` record (RFC 8446, Sections 4.1.2 and 5.1), excluding
     /// later handshake records such as `Finished`; `None` if no
     /// `ClientHello` record was written (e.g. TCP connect failed).
+    #[serde(default)]
     pub client_hello_bytes: Option<u64>,
-    /// Bytes read from the TCP socket during the handshake.
+    /// Bytes read from the TCP socket during the handshake (the server
+    /// flight: `ServerHello`, `EncryptedExtensions`, `Certificate`,
+    /// `CertificateVerify`, `Finished`).
     pub bytes_received: u64,
+    /// Exact wire length (`5 + record_length`) of the initial TLS
+    /// `ServerHello` record (RFC 8446, Sections 4.1.3 and 5.1); `None` if
+    /// no `ServerHello` arrived before failure.
+    #[serde(default)]
+    pub server_hello_bytes: Option<u64>,
     /// Number of successful TCP write calls during the handshake; with
     /// `TCP_NODELAY` this approximates the number of segments emitted.
     pub write_syscalls: u64,
+    /// Number of completed TCP read calls during the server flight.
+    #[serde(default)]
+    pub read_syscalls: u64,
+    /// Microseconds elapsed between the first outbound `ClientHello` write
+    /// and the first inbound byte from the server, or `None` if no server
+    /// byte arrived.
+    #[serde(default)]
+    pub time_to_first_server_byte_us: Option<u64>,
     /// Human-readable cause of failure (TCP error, TLS alert, or timeout);
     /// `None` on success.
     pub failure_reason: Option<String>,
     /// Machine-readable classification of the failure; `None` on success.
+    #[serde(default)]
     pub failure_kind: Option<FailureKind>,
 }
 
@@ -274,7 +433,10 @@ impl HandshakeTelemetry {
             bytes_sent: metrics.bytes_written,
             client_hello_bytes: metrics.client_hello_record_bytes,
             bytes_received: metrics.bytes_read,
+            server_hello_bytes: metrics.server_hello_record_bytes,
             write_syscalls: metrics.write_syscalls,
+            read_syscalls: metrics.read_syscalls,
+            time_to_first_server_byte_us: metrics.time_to_first_server_byte_us,
             failure_reason: Some(reason),
             failure_kind: Some(kind),
         }
@@ -356,12 +518,17 @@ impl ServerCertVerifier for NoCertVerification {
     }
 }
 
-/// Builds a TLS 1.3-only client configuration for `config`.
-fn build_client_config(config: &ProbeConfig) -> Result<ClientConfig, MlmtuError> {
-    let builder = ClientConfig::builder_with_provider(Arc::new(config.profile.crypto_provider()))
+/// Builds a TLS 1.3-only `rustls::ClientConfig` shared by both TCP and QUIC
+/// probes.
+pub(crate) fn build_tls_client_config(
+    profile: KeyExchangeProfile,
+    allow_invalid_certs: bool,
+    alpn_protocols: &[&[u8]],
+) -> Result<ClientConfig, MlmtuError> {
+    let builder = ClientConfig::builder_with_provider(Arc::new(profile.crypto_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])?;
 
-    let client_config = if config.allow_invalid_certs {
+    let mut client_config = if allow_invalid_certs {
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertVerification::new()))
@@ -371,7 +538,15 @@ fn build_client_config(config: &ProbeConfig) -> Result<ClientConfig, MlmtuError>
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         builder.with_root_certificates(roots).with_no_client_auth()
     };
+    if !alpn_protocols.is_empty() {
+        client_config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
+    }
     Ok(client_config)
+}
+
+/// Builds a TLS 1.3-only client configuration for a TCP `ProbeConfig`.
+fn build_client_config(config: &ProbeConfig) -> Result<ClientConfig, MlmtuError> {
+    build_tls_client_config(config.profile, config.allow_invalid_certs, &[])
 }
 
 /// Executes one TLS 1.3 handshake probe and returns its telemetry.
@@ -463,7 +638,10 @@ pub async fn execute_tls_probe(config: ProbeConfig) -> Result<HandshakeTelemetry
                 bytes_sent: wire.bytes_written,
                 client_hello_bytes: wire.client_hello_record_bytes,
                 bytes_received: wire.bytes_read,
+                server_hello_bytes: wire.server_hello_record_bytes,
                 write_syscalls: wire.write_syscalls,
+                read_syscalls: wire.read_syscalls,
+                time_to_first_server_byte_us: wire.time_to_first_server_byte_us,
                 failure_reason: None,
                 failure_kind: None,
             }
@@ -588,6 +766,15 @@ mod tests {
         };
         assert_eq!(h_ch - c_ch, 1184);
         assert!(h_ch < hybrid.bytes_sent);
+        // ServerHello delta must equal the 1,088-byte ML-KEM-768 ciphertext
+        // (FIPS 203).
+        let (Some(h_sh), Some(c_sh)) = (hybrid.server_hello_bytes, classic.server_hello_bytes)
+        else {
+            anyhow::bail!("server_hello_bytes not captured");
+        };
+        assert_eq!(h_sh - c_sh, 1088);
+        assert!(hybrid.read_syscalls >= 1);
+        assert!(hybrid.time_to_first_server_byte_us.is_some());
         Ok(())
     }
 
@@ -748,6 +935,10 @@ mod tests {
         for (profile, code) in [
             (KeyExchangeProfile::ClassicX25519, 0x001D_u16),
             (KeyExchangeProfile::HybridX25519MlKem768, 0x11EC_u16),
+            (KeyExchangeProfile::ClassicSecP256r1, 0x0017_u16),
+            (KeyExchangeProfile::HybridSecP256r1MlKem768, 0x11EB_u16),
+            (KeyExchangeProfile::ClassicSecP384r1, 0x0018_u16),
+            (KeyExchangeProfile::HybridSecP384r1MlKem1024, 0x11ED_u16),
         ] {
             let provider = profile.crypto_provider();
             assert_eq!(provider.kx_groups.len(), 1);
@@ -762,6 +953,45 @@ mod tests {
             .map(|g| u16::from(g.name()))
             .collect();
         assert_eq!(codes, vec![0x11EC, 0x001D]);
+    }
+
+    #[tokio::test]
+    async fn secp256r1_and_secp384r1_hybrid_groups_negotiate_with_exact_deltas(
+    ) -> anyhow::Result<()> {
+        let provider = CryptoProvider {
+            kx_groups: aws_lc_rs::ALL_KX_GROUPS.to_vec(),
+            ..aws_lc_rs::default_provider()
+        };
+        let addr = spawn_tls_server(provider).await?;
+
+        for group in [
+            HybridGroup::SecP256r1MlKem768,
+            HybridGroup::SecP384r1MlKem1024,
+        ] {
+            let hybrid = execute_tls_probe(config(addr, group.hybrid_profile())).await?;
+            let classic = execute_tls_probe(config(addr, group.classic_profile())).await?;
+            assert!(hybrid.succeeded, "{group}: {:?}", hybrid.failure_reason);
+            assert!(classic.succeeded, "{group}: {:?}", classic.failure_reason);
+            assert_eq!(
+                hybrid.negotiated_kx_group.as_deref(),
+                Some(group.hybrid_iana_name())
+            );
+            assert_eq!(
+                classic.negotiated_kx_group.as_deref(),
+                Some(group.classic_iana_name())
+            );
+            let ch_delta = hybrid
+                .client_hello_bytes
+                .unwrap_or(0)
+                .saturating_sub(classic.client_hello_bytes.unwrap_or(0));
+            let sh_delta = hybrid
+                .server_hello_bytes
+                .unwrap_or(0)
+                .saturating_sub(classic.server_hello_bytes.unwrap_or(0));
+            assert_eq!(ch_delta, group.mlkem_encap_key_bytes(), "{group} CH delta");
+            assert_eq!(sh_delta, group.mlkem_ciphertext_bytes(), "{group} SH delta");
+        }
+        Ok(())
     }
 
     #[test]

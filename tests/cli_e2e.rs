@@ -142,7 +142,7 @@ async fn cli_pqc_ready_table_and_json_exit_0() -> anyhow::Result<()> {
     assert_eq!(table_out.status.code(), Some(0));
     let stdout = String::from_utf8(table_out.stdout)?;
     assert!(stdout.contains("Verdict: PqcReadyAndFragmentResilient"));
-    assert!(stdout.contains("ClientHello (B)"));
+    assert!(stdout.contains("CH / SH (B)"));
     Ok(())
 }
 
@@ -295,5 +295,126 @@ async fn cli_ipv6_loopback_flag_works_when_available() -> anyhow::Result<()> {
     assert!(report["target_addr"]
         .as_str()
         .is_some_and(|s| s.starts_with("[::1]:")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_quic_and_sarif_and_batch_and_diff_e2e() -> anyhow::Result<()> {
+    // 1. QUIC PQC server -> --proto quic exits 0 and negotiates X25519MLKEM768.
+    let CertifiedKey { cert, key_pair } =
+        generate_simple_self_signed(vec!["localhost".to_string()])?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+    let mut quic_srv_cfg =
+        ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)?;
+    quic_srv_cfg.alpn_protocols = vec![b"h3".to_vec()];
+    let mut quic_srv = s2n_quic::Server::builder()
+        .with_tls(s2n_quic_rustls::Server::from(Arc::new(quic_srv_cfg)))
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .with_io("127.0.0.1:0")
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .start()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let quic_port = quic_srv.local_addr()?.port().to_string();
+    tokio::spawn(async move {
+        while let Some(mut conn) = quic_srv.accept().await {
+            tokio::spawn(async move {
+                let _ = conn.accept_bidirectional_stream().await;
+            });
+        }
+    });
+
+    let quic_out = run_cli(&[
+        "--target",
+        "localhost",
+        "-4",
+        "--port",
+        &quic_port,
+        "--proto",
+        "quic",
+        "--insecure",
+        "--json",
+    ])
+    .await?;
+    assert_eq!(
+        quic_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&quic_out.stderr)
+    );
+    let quic_json: serde_json::Value = serde_json::from_slice(&quic_out.stdout)?;
+    assert_eq!(quic_json["verdict"], "QuicPqcReady");
+
+    // 2. TCP PQC vs Classic servers -> --file batch + --format sarif + diff regression (exit 2).
+    let pqc_tcp = spawn_tls_server_on("127.0.0.1:0", aws_lc_rs::default_provider()).await?;
+    let classic_tcp = spawn_tls_server_on(
+        "127.0.0.1:0",
+        KeyExchangeProfile::ClassicX25519.crypto_provider(),
+    )
+    .await?;
+
+    let tmp_dir = std::env::temp_dir().join(format!("mlmtu-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let targets_file = tmp_dir.join("targets.txt");
+    let before_json = tmp_dir.join("before.json");
+    let after_json = tmp_dir.join("after.json");
+
+    std::fs::write(
+        &targets_file,
+        format!(
+            "# e2e batch list\n127.0.0.1:{}\n127.0.0.1:{}\n",
+            pqc_tcp.port(),
+            classic_tcp.port()
+        ),
+    )?;
+
+    let targets_str = targets_file.to_string_lossy().to_string();
+    let sarif_out = run_cli(&[
+        "--file",
+        &targets_str,
+        "--concurrency",
+        "2",
+        "--insecure",
+        "--format",
+        "sarif",
+    ])
+    .await?;
+    assert_eq!(sarif_out.status.code(), Some(2));
+    let sarif: serde_json::Value = serde_json::from_slice(&sarif_out.stdout)?;
+    assert_eq!(sarif["version"], "2.1.0");
+    assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "MLMTU003");
+
+    // Generate before (PQC ready) and after (Classic only) JSON snapshots, then diff.
+    let before_out = run_cli(&[
+        "--target",
+        "127.0.0.1",
+        "--port",
+        &pqc_tcp.port().to_string(),
+        "--insecure",
+        "--json",
+    ])
+    .await?;
+    let after_out = run_cli(&[
+        "--target",
+        "127.0.0.1",
+        "--port",
+        &classic_tcp.port().to_string(),
+        "--insecure",
+        "--json",
+    ])
+    .await?;
+    std::fs::write(&before_json, &before_out.stdout)?;
+    std::fs::write(&after_json, &after_out.stdout)?;
+
+    let before_str = before_json.to_string_lossy().to_string();
+    let after_str = after_json.to_string_lossy().to_string();
+    let diff_out = run_cli(&["diff", &before_str, &after_str, "--format", "sarif"]).await?;
+    assert_eq!(diff_out.status.code(), Some(2));
+    let diff_sarif: serde_json::Value = serde_json::from_slice(&diff_out.stdout)?;
+    assert_eq!(diff_sarif["runs"][0]["results"][0]["ruleId"], "MLMTU007");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(())
 }

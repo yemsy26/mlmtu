@@ -1,0 +1,857 @@
+//! Hybrid post-quantum QUIC (RFC 9000 / RFC 9001) handshake probe engine.
+//!
+//! Unlike TLS over TCP, QUIC mandates that Initial UDP datagrams be padded
+//! to at least 1,200 bytes (RFC 9000, Section 14.1). A classic `X25519`
+//! `ClientHello` (~240 B) fits in a single Initial datagram, whereas a
+//! hybrid `X25519MLKEM768` (FIPS 203) or `secp384r1MLKEM1024` `ClientHello`
+//! (>1,400 B) spans multiple Initial datagrams, exercising UDP middleboxes,
+//! anti-amplification limits (RFC 9000, Section 8.1), and QUIC `Retry`
+//! flows (Section 17.2.5).
+//!
+//! All TLS cryptography is performed by `rustls` + `aws-lc-rs` through
+//! `s2n-quic` + `s2n-quic-rustls`.
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use comfy_table::presets::UTF8_FULL_CONDENSED;
+use comfy_table::{ContentArrangement, Table};
+use rustls::AlertDescription;
+use s2n_quic::client::Connect;
+use s2n_quic::connection;
+use s2n_quic::provider::event::{events, ConnectionInfo, ConnectionMeta, Subscriber};
+use s2n_quic::provider::io::tokio::Builder as IoBuilder;
+use s2n_quic::Client;
+use serde::{Deserialize, Serialize};
+
+use crate::tls::probe::build_tls_client_config;
+use crate::tls::{FailureKind, HybridGroup, KeyExchangeProfile};
+use crate::MlmtuError;
+
+/// Minimum QUIC initial IP-layer MTU (1,200 B QUIC payload per RFC 9000
+/// Section 14.1 + 20 B IPv4 header + 8 B UDP header).
+pub const MIN_QUIC_INITIAL_MTU: u16 = 1228;
+
+/// ALPN protocol offered on QUIC probes (HTTP/3, RFC 9114).
+const H3_ALPN: &[&[u8]] = &[b"h3"];
+
+/// Parameters of a single QUIC handshake probe.
+#[derive(Debug, Clone)]
+pub struct QuicProbeConfig {
+    /// Host name sent in the TLS `server_name` extension (SNI).
+    pub target_host: String,
+    /// Resolved UDP endpoint (`ip:port`).
+    pub target_addr: SocketAddr,
+    /// Key exchange group profile to offer in the QUIC CRYPTO `ClientHello`.
+    pub profile: KeyExchangeProfile,
+    /// Initial IP-layer MTU in bytes (`>= 1228`, RFC 9000 Section 14.1).
+    pub initial_mtu: u16,
+    /// Deadline for completing the QUIC handshake.
+    pub timeout: Duration,
+    /// Disables X.509 certificate chain and hostname validation (lab only).
+    pub allow_invalid_certs: bool,
+}
+
+/// Wire-level measurements and outcome of one QUIC handshake probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuicHandshakeTelemetry {
+    /// Key exchange profile offered in the QUIC `ClientHello`.
+    pub profile_requested: KeyExchangeProfile,
+    /// `true` if the QUIC 1-RTT handshake completed.
+    pub succeeded: bool,
+    /// Negotiated `NamedGroup` reported by `s2n-quic`'s `rustls` session.
+    pub negotiated_kx_group: Option<String>,
+    /// Negotiated ALPN protocol (typically `"h3"`), if any.
+    pub alpn_protocol: Option<String>,
+    /// Wall-clock duration of the QUIC handshake attempt, in microseconds.
+    pub handshake_duration_us: u128,
+    /// Microseconds elapsed from the first outbound UDP datagram to the
+    /// first inbound UDP datagram from the server.
+    pub time_to_first_server_byte_us: Option<u64>,
+    /// Number of UDP datagrams transmitted during the handshake.
+    pub udp_datagrams_sent: u64,
+    /// Total UDP payload bytes transmitted during the handshake.
+    pub udp_bytes_sent: u64,
+    /// Largest single outbound UDP datagram payload observed, in bytes.
+    pub max_outbound_datagram_bytes: u16,
+    /// Number of UDP datagrams received from the peer during the handshake.
+    pub udp_datagrams_received: u64,
+    /// Total UDP payload bytes received from the peer during the handshake.
+    pub udp_bytes_received: u64,
+    /// Largest single inbound UDP datagram payload observed, in bytes.
+    pub max_inbound_datagram_bytes: u16,
+    /// Number of QUIC `Initial` packets transmitted (including splits and
+    /// retransmissions).
+    pub initial_packets_sent: u64,
+    /// `true` if a QUIC `Retry` packet (RFC 9000, Section 17.2.5) arrived.
+    pub retry_received: bool,
+    /// Number of QUIC packets declared lost during the handshake.
+    pub packets_lost: u64,
+    /// Latest path MTU reported by `s2n-quic`, if an MTU event fired.
+    pub observed_mtu: Option<u16>,
+    /// Human-readable cause of failure; `None` on success.
+    pub failure_reason: Option<String>,
+    /// Machine-readable classification of the failure; `None` on success.
+    pub failure_kind: Option<FailureKind>,
+}
+
+/// Shared mutable state updated by [`QuicTelemetrySubscriber`].
+#[derive(Debug, Default)]
+struct QuicCollector {
+    first_tx_at: Option<Instant>,
+    ttfb_us: Option<u64>,
+    negotiated_kx_group: Option<String>,
+    udp_datagrams_sent: u64,
+    udp_bytes_sent: u64,
+    max_outbound_datagram_bytes: u16,
+    udp_datagrams_received: u64,
+    udp_bytes_received: u64,
+    max_inbound_datagram_bytes: u16,
+    initial_packets_sent: u64,
+    retry_received: bool,
+    packets_lost: u64,
+    observed_mtu: Option<u16>,
+    tls_failure_detail: Option<String>,
+}
+
+/// `s2n-quic` event subscriber that records wire telemetry without
+/// introducing any custom socket layer or cryptographic logic.
+#[derive(Debug, Clone)]
+struct QuicTelemetrySubscriber {
+    state: Arc<Mutex<QuicCollector>>,
+}
+
+impl QuicTelemetrySubscriber {
+    fn new() -> (Self, Arc<Mutex<QuicCollector>>) {
+        let state = Arc::new(Mutex::new(QuicCollector::default()));
+        (
+            Self {
+                state: Arc::clone(&state),
+            },
+            state,
+        )
+    }
+
+    fn with_state(&self, f: impl FnOnce(&mut QuicCollector)) {
+        if let Ok(mut guard) = self.state.lock() {
+            f(&mut guard);
+        }
+    }
+}
+
+impl Subscriber for QuicTelemetrySubscriber {
+    type ConnectionContext = ();
+
+    fn create_connection_context(
+        &mut self,
+        _meta: &ConnectionMeta,
+        _info: &ConnectionInfo,
+    ) -> Self::ConnectionContext {
+    }
+
+    fn on_key_exchange_group(
+        &mut self,
+        _context: &mut Self::ConnectionContext,
+        _meta: &ConnectionMeta,
+        event: &events::KeyExchangeGroup,
+    ) {
+        let name = event.chosen_group_name.to_string();
+        self.with_state(|s| s.negotiated_kx_group = Some(name));
+    }
+
+    fn on_datagram_sent(
+        &mut self,
+        _context: &mut Self::ConnectionContext,
+        _meta: &ConnectionMeta,
+        event: &events::DatagramSent,
+    ) {
+        let len = event.len;
+        self.with_state(|s| {
+            if s.first_tx_at.is_none() {
+                s.first_tx_at = Some(Instant::now());
+            }
+            s.udp_datagrams_sent = s.udp_datagrams_sent.saturating_add(1);
+            s.udp_bytes_sent = s.udp_bytes_sent.saturating_add(u64::from(len));
+            s.max_outbound_datagram_bytes = s.max_outbound_datagram_bytes.max(len);
+        });
+    }
+
+    fn on_datagram_received(
+        &mut self,
+        _context: &mut Self::ConnectionContext,
+        _meta: &ConnectionMeta,
+        event: &events::DatagramReceived,
+    ) {
+        let len = event.len;
+        self.with_state(|s| {
+            if s.ttfb_us.is_none() {
+                if let Some(started) = s.first_tx_at {
+                    s.ttfb_us =
+                        Some(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+                }
+            }
+            s.udp_datagrams_received = s.udp_datagrams_received.saturating_add(1);
+            s.udp_bytes_received = s.udp_bytes_received.saturating_add(u64::from(len));
+            s.max_inbound_datagram_bytes = s.max_inbound_datagram_bytes.max(len);
+        });
+    }
+
+    fn on_packet_sent(
+        &mut self,
+        _context: &mut Self::ConnectionContext,
+        _meta: &ConnectionMeta,
+        event: &events::PacketSent,
+    ) {
+        if matches!(event.packet_header, events::PacketHeader::Initial { .. }) {
+            self.with_state(|s| s.initial_packets_sent = s.initial_packets_sent.saturating_add(1));
+        }
+    }
+
+    fn on_packet_received(
+        &mut self,
+        _context: &mut Self::ConnectionContext,
+        _meta: &ConnectionMeta,
+        event: &events::PacketReceived,
+    ) {
+        if matches!(event.packet_header, events::PacketHeader::Retry { .. }) {
+            self.with_state(|s| s.retry_received = true);
+        }
+    }
+
+    fn on_packet_lost(
+        &mut self,
+        _context: &mut Self::ConnectionContext,
+        _meta: &ConnectionMeta,
+        _event: &events::PacketLost,
+    ) {
+        self.with_state(|s| s.packets_lost = s.packets_lost.saturating_add(1));
+    }
+
+    fn on_mtu_updated(
+        &mut self,
+        _context: &mut Self::ConnectionContext,
+        _meta: &ConnectionMeta,
+        event: &events::MtuUpdated,
+    ) {
+        let mtu = event.mtu;
+        self.with_state(|s| s.observed_mtu = Some(mtu));
+    }
+
+    fn on_tls_handshake_failed(
+        &mut self,
+        _context: &mut Self::ConnectionContext,
+        _meta: &ConnectionMeta,
+        event: &events::TlsHandshakeFailed,
+    ) {
+        let detail = event.error.to_string();
+        self.with_state(|s| s.tls_failure_detail = Some(detail));
+    }
+}
+
+/// Classifies an `s2n-quic` connection error into [`FailureKind`].
+///
+/// Per RFC 9001 Section 4.8, QUIC transport error codes in `0x0100..=0x01FF`
+/// carry a TLS 1.3 `AlertDescription` in the low byte.
+fn classify_quic_error(err: &connection::Error, tls_detail: Option<&str>) -> FailureKind {
+    match err {
+        connection::Error::Transport { code, .. } => {
+            let raw = code.as_u64();
+            if (0x0100..=0x01FF).contains(&raw) {
+                let alert_byte = (raw - 0x0100) as u8;
+                let desc = AlertDescription::from(alert_byte);
+                if matches!(
+                    desc,
+                    AlertDescription::BadCertificate
+                        | AlertDescription::UnsupportedCertificate
+                        | AlertDescription::CertificateRevoked
+                        | AlertDescription::CertificateExpired
+                        | AlertDescription::CertificateUnknown
+                        | AlertDescription::UnknownCA
+                ) {
+                    return FailureKind::CertificateRejected;
+                }
+                return FailureKind::TlsAlert {
+                    alert: format!("{desc:?}"),
+                };
+            }
+            if tls_detail.is_some_and(|d| d.to_ascii_lowercase().contains("certificate")) {
+                return FailureKind::CertificateRejected;
+            }
+            FailureKind::Other
+        }
+        connection::Error::IdleTimerExpired { .. }
+        | connection::Error::MaxHandshakeDurationExceeded { .. } => FailureKind::Timeout,
+        connection::Error::StatelessReset { .. } | connection::Error::Closed { .. } => {
+            FailureKind::PeerReset
+        }
+        _ => FailureKind::Other,
+    }
+}
+
+/// Executes one QUIC / HTTP/3 handshake probe over UDP and returns its
+/// telemetry.
+///
+/// Network and TLS handshake failures (including `CRYPTO_ERROR` alerts,
+/// stateless resets, and timeouts) return `Ok(QuicHandshakeTelemetry {
+/// succeeded: false, .. })` with all observed UDP counters preserved.
+///
+/// # Errors
+///
+/// * [`MlmtuError::InvalidQuicMtu`] if `initial_mtu < 1228`.
+/// * [`MlmtuError::TlsConfig`] if `rustls` rejects the configuration.
+/// * [`MlmtuError::QuicConfig`] if the local UDP socket or QUIC client
+///   cannot be initialized.
+pub async fn execute_quic_probe(
+    config: QuicProbeConfig,
+) -> Result<QuicHandshakeTelemetry, MlmtuError> {
+    if config.initial_mtu < MIN_QUIC_INITIAL_MTU {
+        return Err(MlmtuError::InvalidQuicMtu(config.initial_mtu));
+    }
+
+    let tls_config = build_tls_client_config(config.profile, config.allow_invalid_certs, H3_ALPN)?;
+    let tls_provider = s2n_quic_rustls::Client::from(Arc::new(tls_config));
+
+    let bind_addr = match config.target_addr {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let io_provider = IoBuilder::default()
+        .with_receive_address(bind_addr)
+        .map_err(|e| MlmtuError::QuicConfig(format!("UDP bind {bind_addr} failed: {e}")))?
+        .with_max_mtu(config.initial_mtu.max(1500))
+        .map_err(|e| MlmtuError::QuicConfig(format!("max_mtu failed: {e}")))?
+        .with_initial_mtu(config.initial_mtu)
+        .map_err(|e| MlmtuError::QuicConfig(format!("initial_mtu failed: {e}")))?
+        .with_gso_disabled()
+        .map_err(|e| MlmtuError::QuicConfig(format!("disabling GSO failed: {e}")))?
+        .build()
+        .map_err(|e| MlmtuError::QuicConfig(format!("QUIC IO build failed: {e}")))?;
+
+    let (subscriber, collector) = QuicTelemetrySubscriber::new();
+    let client = Client::builder()
+        .with_tls(tls_provider)
+        .map_err(|e| MlmtuError::QuicConfig(format!("QUIC TLS provider error: {e}")))?
+        .with_io(io_provider)
+        .map_err(|e| MlmtuError::QuicConfig(format!("QUIC IO provider error: {e}")))?
+        .with_event(subscriber)
+        .map_err(|e| MlmtuError::QuicConfig(format!("QUIC event subscriber error: {e}")))?
+        .start()
+        .map_err(|e| MlmtuError::QuicConfig(format!("QUIC client start failed: {e}")))?;
+
+    let connect = Connect::new(config.target_addr).with_server_name(config.target_host.as_str());
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(config.timeout, client.connect(connect)).await;
+    let handshake_duration_us = started.elapsed().as_micros();
+
+    let (succeeded, alpn_protocol, failure_kind, failure_reason) = match outcome {
+        Ok(Ok(conn)) => {
+            let alpn = conn
+                .application_protocol()
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok());
+            drop(conn);
+            (true, alpn, None, None)
+        }
+        Ok(Err(err)) => {
+            let detail = collector
+                .lock()
+                .ok()
+                .and_then(|g| g.tls_failure_detail.clone());
+            let kind = classify_quic_error(&err, detail.as_deref());
+            let reason = match detail {
+                Some(d) => format!("QUIC handshake failed: {err} ({d})"),
+                None => format!("QUIC handshake failed: {err}"),
+            };
+            (false, None, Some(kind), Some(reason))
+        }
+        Err(_) => (
+            false,
+            None,
+            Some(FailureKind::Timeout),
+            Some(format!(
+                "timeout: QUIC handshake did not complete within the {} ms deadline",
+                config.timeout.as_millis()
+            )),
+        ),
+    };
+
+    // Stop the endpoint task cleanly after capturing the handshake result.
+    drop(client);
+
+    let snap = collector
+        .lock()
+        .map(|g| {
+            (
+                g.negotiated_kx_group.clone(),
+                g.ttfb_us,
+                g.udp_datagrams_sent,
+                g.udp_bytes_sent,
+                g.max_outbound_datagram_bytes,
+                g.udp_datagrams_received,
+                g.udp_bytes_received,
+                g.max_inbound_datagram_bytes,
+                g.initial_packets_sent,
+                g.retry_received,
+                g.packets_lost,
+                g.observed_mtu,
+            )
+        })
+        .unwrap_or_default();
+
+    Ok(QuicHandshakeTelemetry {
+        profile_requested: config.profile,
+        succeeded,
+        negotiated_kx_group: snap.0,
+        alpn_protocol,
+        handshake_duration_us,
+        time_to_first_server_byte_us: snap.1,
+        udp_datagrams_sent: snap.2,
+        udp_bytes_sent: snap.3,
+        max_outbound_datagram_bytes: snap.4,
+        udp_datagrams_received: snap.5,
+        udp_bytes_received: snap.6,
+        max_inbound_datagram_bytes: snap.7,
+        initial_packets_sent: snap.8,
+        retry_received: snap.9,
+        packets_lost: snap.10,
+        observed_mtu: snap.11,
+        failure_reason,
+        failure_kind,
+    })
+}
+
+/// Deterministic diagnosis derived strictly from the three QUIC UDP probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum QuicVerdict {
+    /// The QUIC handshake negotiated the requested hybrid post-quantum group.
+    QuicPqcReady,
+    /// The browser-style hybrid+classic QUIC offer completed with the classic
+    /// group, proving a multi-datagram hybrid Initial flight crossed UDP;
+    /// the server does not support the hybrid group over QUIC.
+    QuicClassicOnlyNoPqcSupport,
+    /// Classic QUIC succeeded, but both hybrid-sized QUIC offers failed
+    /// silently without a TLS alert (timeout or reset). Consistent with a
+    /// UDP middlebox, MTU drop, or anti-amplification failure on
+    /// multi-datagram hybrid QUIC Initial flights.
+    QuicHybridBlockedOrDropped,
+    /// Even classic QUIC failed (UDP port blocked, server does not speak
+    /// QUIC/HTTP/3, certificate rejected, or timeout).
+    QuicUnreachableOrError,
+    /// Observations across the three QUIC probes contradicted each other.
+    Inconclusive,
+}
+
+impl QuicVerdict {
+    /// Classifies the three QUIC probe outcomes for `group`.
+    pub fn from_evidence(
+        group: HybridGroup,
+        baseline_classic: &QuicHandshakeTelemetry,
+        hybrid_pqc: &QuicHandshakeTelemetry,
+        browser_like_fallback: &QuicHandshakeTelemetry,
+    ) -> Self {
+        let hybrid_name = group.hybrid_iana_name();
+        let classic_name = group.classic_iana_name();
+
+        if negotiated_quic(hybrid_pqc, hybrid_name) {
+            return Self::QuicPqcReady;
+        }
+        if !baseline_classic.succeeded {
+            return if browser_like_fallback.succeeded {
+                Self::Inconclusive
+            } else {
+                Self::QuicUnreachableOrError
+            };
+        }
+        if negotiated_quic(browser_like_fallback, classic_name) {
+            return Self::QuicClassicOnlyNoPqcSupport;
+        }
+        if browser_like_fallback.succeeded {
+            return Self::Inconclusive;
+        }
+        if quic_silent_failure(hybrid_pqc) && quic_silent_failure(browser_like_fallback) {
+            Self::QuicHybridBlockedOrDropped
+        } else {
+            Self::Inconclusive
+        }
+    }
+
+    /// Process exit code: `0` PQC ready, `2` PQC unsupported or UDP hybrid
+    /// blocked, `1` unreachable or inconclusive.
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Self::QuicPqcReady => 0,
+            Self::QuicClassicOnlyNoPqcSupport | Self::QuicHybridBlockedOrDropped => 2,
+            Self::QuicUnreachableOrError | Self::Inconclusive => 1,
+        }
+    }
+}
+
+impl fmt::Display for QuicVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+fn negotiated_quic(t: &QuicHandshakeTelemetry, expected: &str) -> bool {
+    t.succeeded
+        && t.negotiated_kx_group
+            .as_deref()
+            .is_some_and(|g| g.eq_ignore_ascii_case(expected))
+}
+
+fn quic_silent_failure(t: &QuicHandshakeTelemetry) -> bool {
+    !t.succeeded
+        && t.failure_kind
+            .as_ref()
+            .is_some_and(FailureKind::is_silent_transport_failure)
+}
+
+/// Configuration for [`run_quic_matrix`].
+#[derive(Debug, Clone)]
+pub struct QuicMatrixConfig {
+    /// TLS `server_name` (SNI).
+    pub target_host: String,
+    /// Resolved UDP endpoint (`ip:port`).
+    pub target_addr: SocketAddr,
+    /// Hybrid PQC group family to evaluate.
+    pub group: HybridGroup,
+    /// Initial QUIC IP-layer MTU (`>= 1228`).
+    pub initial_mtu: u16,
+    /// Per-probe handshake deadline.
+    pub timeout: Duration,
+    /// Skip X.509 certificate verification (lab only).
+    pub allow_invalid_certs: bool,
+}
+
+/// Results of the three-handshake QUIC / HTTP/3 diagnostic matrix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuicMatrixReport {
+    /// `mlmtu` crate version that produced the report.
+    pub tool_version: String,
+    /// TLS `server_name` used for all probes.
+    pub target_host: String,
+    /// Resolved UDP endpoint string.
+    pub target_addr: String,
+    /// Hybrid group family evaluated.
+    #[serde(default)]
+    pub hybrid_group: HybridGroup,
+    /// Initial QUIC IP MTU configured on the client.
+    pub initial_mtu: u16,
+    /// Classic ECDHE QUIC baseline probe.
+    pub baseline_classic: QuicHandshakeTelemetry,
+    /// Hybrid-only PQC QUIC probe.
+    pub hybrid_pqc: QuicHandshakeTelemetry,
+    /// Browser-style `[hybrid, classic]` QUIC fallback probe.
+    pub browser_like_fallback: QuicHandshakeTelemetry,
+    /// Deterministic QUIC diagnosis.
+    pub verdict: QuicVerdict,
+    /// Concise explanation citing observed datagrams, Initials, and Retries.
+    pub verdict_summary: String,
+}
+
+/// Executes the three-probe QUIC matrix sequentially against one endpoint.
+///
+/// # Errors
+///
+/// Returns [`MlmtuError::InvalidQuicMtu`] if `initial_mtu < 1228` or any
+/// configuration error from [`execute_quic_probe`].
+pub async fn run_quic_matrix(config: QuicMatrixConfig) -> Result<QuicMatrixReport, MlmtuError> {
+    if config.initial_mtu < MIN_QUIC_INITIAL_MTU {
+        return Err(MlmtuError::InvalidQuicMtu(config.initial_mtu));
+    }
+    let make = |profile| QuicProbeConfig {
+        target_host: config.target_host.clone(),
+        target_addr: config.target_addr,
+        profile,
+        initial_mtu: config.initial_mtu,
+        timeout: config.timeout,
+        allow_invalid_certs: config.allow_invalid_certs,
+    };
+
+    let baseline_classic = execute_quic_probe(make(config.group.classic_profile())).await?;
+    let hybrid_pqc = execute_quic_probe(make(config.group.hybrid_profile())).await?;
+    let browser_like_fallback =
+        execute_quic_probe(make(config.group.browser_like_profile())).await?;
+
+    Ok(QuicMatrixReport::from_probes(
+        config.target_host,
+        config.target_addr.to_string(),
+        config.group,
+        config.initial_mtu,
+        [baseline_classic, hybrid_pqc, browser_like_fallback],
+    ))
+}
+
+impl QuicMatrixReport {
+    /// Assembles a [`QuicMatrixReport`] from three completed QUIC probes.
+    pub fn from_probes(
+        target_host: String,
+        target_addr: String,
+        hybrid_group: HybridGroup,
+        initial_mtu: u16,
+        probes: [QuicHandshakeTelemetry; 3],
+    ) -> Self {
+        let [baseline_classic, hybrid_pqc, browser_like_fallback] = probes;
+        let verdict = QuicVerdict::from_evidence(
+            hybrid_group,
+            &baseline_classic,
+            &hybrid_pqc,
+            &browser_like_fallback,
+        );
+        let (c, h, b) = (&baseline_classic, &hybrid_pqc, &browser_like_fallback);
+        let retry_note = if h.retry_received {
+            " (server issued a QUIC Retry)"
+        } else {
+            ""
+        };
+        let verdict_summary = match verdict {
+            QuicVerdict::QuicPqcReady => format!(
+                "{hybrid_group} was negotiated over QUIC/UDP ({} datagrams / {} B sent, {} \
+                 Initial packets, {} lost{retry_note}) vs classic baseline ({} datagrams / {} B).",
+                h.udp_datagrams_sent,
+                h.udp_bytes_sent,
+                h.initial_packets_sent,
+                h.packets_lost,
+                c.udp_datagrams_sent,
+                c.udp_bytes_sent
+            ),
+            QuicVerdict::QuicClassicOnlyNoPqcSupport => format!(
+                "The browser-style QUIC offer ({} datagrams / {} B) crossed UDP and fell back to \
+                 {}, while the {hybrid_group}-only offer failed ({}). The server does not \
+                 negotiate {hybrid_group} over QUIC.",
+                b.udp_datagrams_sent,
+                b.udp_bytes_sent,
+                hybrid_group.classic_iana_name(),
+                h.failure_reason.as_deref().unwrap_or("unknown error")
+            ),
+            QuicVerdict::QuicHybridBlockedOrDropped => format!(
+                "Classic QUIC ({}) succeeded ({} datagrams), but both hybrid-sized QUIC offers \
+                 failed without a TLS alert (hybrid: {} datagrams, {} lost; browser-style: {} \
+                 datagrams). Consistent with UDP MTU / middlebox drops on multi-datagram Initials.",
+                hybrid_group.classic_iana_name(),
+                c.udp_datagrams_sent,
+                h.udp_datagrams_sent,
+                h.packets_lost,
+                b.udp_datagrams_sent
+            ),
+            QuicVerdict::QuicUnreachableOrError => format!(
+                "Classic QUIC ({}) failed ({}) and no hybrid QUIC handshake succeeded.",
+                hybrid_group.classic_iana_name(),
+                c.failure_reason.as_deref().unwrap_or("unknown error")
+            ),
+            QuicVerdict::Inconclusive => format!(
+                "Contradictory QUIC observations (classic ok={}, hybrid ok={}, browser-style \
+                 ok={}); re-run the QUIC matrix.",
+                c.succeeded, h.succeeded, b.succeeded
+            ),
+        };
+
+        Self {
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            target_host,
+            target_addr,
+            hybrid_group,
+            initial_mtu,
+            baseline_classic,
+            hybrid_pqc,
+            browser_like_fallback,
+            verdict,
+            verdict_summary,
+        }
+    }
+
+    /// Renders the QUIC matrix as a human-readable table + verdict block.
+    pub fn render_table(&self) -> String {
+        let mut table = Table::new();
+        table
+            .load_preset(UTF8_FULL_CONDENSED)
+            .set_content_arrangement(ContentArrangement::Dynamic)
+            .set_width(175)
+            .set_header(vec![
+                "QUIC Test",
+                "Offered Groups",
+                "Status",
+                "Negotiated Group",
+                "UDP TX (dg/B)",
+                "Initials",
+                "Retry",
+                "Lost",
+                "TTFB (ms)",
+                "Latency (ms)",
+                "Failure Kind",
+            ]);
+
+        let rows: [(&str, &QuicHandshakeTelemetry); 3] = [
+            ("Classic QUIC", &self.baseline_classic),
+            ("Hybrid PQC QUIC", &self.hybrid_pqc),
+            ("Browser-style QUIC", &self.browser_like_fallback),
+        ];
+        for (label, t) in rows {
+            table.add_row(vec![
+                label.to_string(),
+                t.profile_requested.offered_groups().to_string(),
+                if t.succeeded { "PASS" } else { "FAIL" }.to_string(),
+                t.negotiated_kx_group.clone().unwrap_or_else(|| "-".into()),
+                format!("{} / {}", t.udp_datagrams_sent, t.udp_bytes_sent),
+                t.initial_packets_sent.to_string(),
+                if t.retry_received { "yes" } else { "no" }.to_string(),
+                t.packets_lost.to_string(),
+                t.time_to_first_server_byte_us
+                    .map_or_else(|| "-".into(), |us| format!("{:.2}", us as f64 / 1000.0)),
+                format!("{:.2}", t.handshake_duration_us as f64 / 1000.0),
+                t.failure_kind
+                    .as_ref()
+                    .map_or_else(|| "-".into(), ToString::to_string),
+            ]);
+        }
+
+        format!(
+            "mlmtu v{} | QUIC/UDP target {} ({}) | group {} | initial MTU {} B\n{table}\n\
+             QUIC Verdict: {}\n{}\n",
+            self.tool_version,
+            self.target_host,
+            self.target_addr,
+            self.hybrid_group,
+            self.initial_mtu,
+            self.verdict,
+            self.verdict_summary
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{generate_simple_self_signed, CertifiedKey};
+    use rustls::crypto::{aws_lc_rs, CryptoProvider};
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::ServerConfig;
+    use s2n_quic::Server;
+    use tokio::net::UdpSocket;
+
+    async fn spawn_quic_server(provider: CryptoProvider) -> anyhow::Result<SocketAddr> {
+        let CertifiedKey { cert, key_pair } =
+            generate_simple_self_signed(vec!["localhost".to_string()])?;
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+        let mut server_config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)?;
+        server_config.alpn_protocols = vec![b"h3".to_vec()];
+        let tls = s2n_quic_rustls::Server::from(Arc::new(server_config));
+
+        let mut server = Server::builder()
+            .with_tls(tls)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .with_io("127.0.0.1:0")
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .start()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let addr = server.local_addr()?;
+
+        tokio::spawn(async move {
+            while let Some(mut conn) = server.accept().await {
+                tokio::spawn(async move {
+                    let _ = conn.accept_bidirectional_stream().await;
+                });
+            }
+        });
+        Ok(addr)
+    }
+
+    fn matrix_cfg(addr: SocketAddr, group: HybridGroup) -> QuicMatrixConfig {
+        QuicMatrixConfig {
+            target_host: "localhost".into(),
+            target_addr: addr,
+            group,
+            initial_mtu: MIN_QUIC_INITIAL_MTU,
+            timeout: Duration::from_secs(5),
+            allow_invalid_certs: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn quic_pqc_ready_measures_multi_initial_datagrams() -> anyhow::Result<()> {
+        let addr = spawn_quic_server(aws_lc_rs::default_provider()).await?;
+        let report = run_quic_matrix(matrix_cfg(addr, HybridGroup::X25519MlKem768)).await?;
+
+        assert_eq!(report.verdict, QuicVerdict::QuicPqcReady, "{report:?}");
+        assert_eq!(report.verdict.exit_code(), 0);
+        assert_eq!(
+            report.hybrid_pqc.negotiated_kx_group.as_deref(),
+            Some("X25519MLKEM768")
+        );
+        assert_eq!(report.hybrid_pqc.alpn_protocol.as_deref(), Some("h3"));
+        // Hybrid ClientHello (~1420 B) exceeds one 1,200 B QUIC Initial datagram.
+        assert!(
+            report.hybrid_pqc.initial_packets_sent >= 2,
+            "hybrid initials = {}",
+            report.hybrid_pqc.initial_packets_sent
+        );
+        assert!(report.hybrid_pqc.udp_bytes_sent > report.baseline_classic.udp_bytes_sent);
+        assert!(report.hybrid_pqc.time_to_first_server_byte_us.is_some());
+        assert!(report.render_table().contains("QUIC Verdict: QuicPqcReady"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quic_classic_only_server_reports_classic_only_verdict() -> anyhow::Result<()> {
+        let addr = spawn_quic_server(KeyExchangeProfile::ClassicX25519.crypto_provider()).await?;
+        let report = run_quic_matrix(matrix_cfg(addr, HybridGroup::X25519MlKem768)).await?;
+
+        assert_eq!(
+            report.verdict,
+            QuicVerdict::QuicClassicOnlyNoPqcSupport,
+            "{}",
+            report.verdict_summary
+        );
+        assert_eq!(report.verdict.exit_code(), 2);
+        assert!(matches!(
+            report.hybrid_pqc.failure_kind,
+            Some(FailureKind::TlsAlert { .. })
+        ));
+        assert_eq!(
+            report.browser_like_fallback.negotiated_kx_group.as_deref(),
+            Some("X25519")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quic_blackhole_udp_socket_reports_timeout_and_preserves_tx_counts(
+    ) -> anyhow::Result<()> {
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = blackhole.local_addr()?;
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while blackhole.recv_from(&mut buf).await.is_ok() {}
+        });
+
+        let mut cfg = matrix_cfg(addr, HybridGroup::X25519MlKem768);
+        cfg.timeout = Duration::from_millis(200);
+        let report = run_quic_matrix(cfg).await?;
+
+        assert_eq!(report.verdict, QuicVerdict::QuicUnreachableOrError);
+        assert_eq!(report.verdict.exit_code(), 1);
+        assert_eq!(
+            report.baseline_classic.failure_kind,
+            Some(FailureKind::Timeout)
+        );
+        assert!(report.hybrid_pqc.udp_datagrams_sent >= 1);
+        assert!(report.hybrid_pqc.udp_bytes_sent >= 1200);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quic_rejects_mtu_below_rfc9000_minimum() {
+        let addr: SocketAddr = ([127, 0, 0, 1], 443).into();
+        let mut cfg = matrix_cfg(addr, HybridGroup::X25519MlKem768);
+        cfg.initial_mtu = 1199;
+        assert!(matches!(
+            run_quic_matrix(cfg).await,
+            Err(MlmtuError::InvalidQuicMtu(1199))
+        ));
+    }
+}

@@ -21,18 +21,21 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Sleep;
 
 use crate::MlmtuError;
 
+/// Sentinel stored in `AtomicU64` before the first server byte is observed.
+const UNSET_U64: u64 = u64::MAX;
+
 /// Snapshot of transport-level I/O counters recorded by a [`FragmentedStream`].
 ///
 /// Counters saturate at [`u64::MAX`] instead of wrapping.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamMetrics {
     /// Total bytes actually accepted by the underlying transport's writes.
     pub bytes_written: u64,
@@ -48,10 +51,18 @@ pub struct StreamMetrics {
     /// `Handshake` record carrying a `ClientHello` (RFC 8446, Sections 4.1.2
     /// and 5.1), or `None` if no such header was observed on outbound writes.
     pub client_hello_record_bytes: Option<u64>,
+    /// Total wire length (`5 + record_length`) of the initial inbound TLS
+    /// `Handshake` record carrying a `ServerHello` (RFC 8446, Sections 4.1.3
+    /// and 5.1), or `None` if no such header was observed on inbound reads.
+    pub server_hello_record_bytes: Option<u64>,
+    /// Elapsed microseconds from the first non-empty outbound write to the
+    /// first non-empty inbound read (server time-to-first-byte), or `None`
+    /// if no outbound write followed by an inbound read occurred.
+    pub time_to_first_server_byte_us: Option<u64>,
 }
 
 /// Lock-free shared storage for [`StreamMetrics`] counters.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct SharedCounters {
     /// See [`StreamMetrics::bytes_written`].
     bytes_written: AtomicU64,
@@ -64,6 +75,25 @@ struct SharedCounters {
     /// `0` until a TLS `ClientHello` record header is observed; otherwise
     /// `5 + record_length`.
     client_hello_record_bytes: AtomicU64,
+    /// `0` until a TLS `ServerHello` record header is observed; otherwise
+    /// `5 + record_length`.
+    server_hello_record_bytes: AtomicU64,
+    /// `UNSET_U64` until the first server byte is read after a client write.
+    time_to_first_server_byte_us: AtomicU64,
+}
+
+impl Default for SharedCounters {
+    fn default() -> Self {
+        Self {
+            bytes_written: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
+            write_syscalls: AtomicU64::new(0),
+            read_syscalls: AtomicU64::new(0),
+            client_hello_record_bytes: AtomicU64::new(0),
+            server_hello_record_bytes: AtomicU64::new(0),
+            time_to_first_server_byte_us: AtomicU64::new(UNSET_U64),
+        }
+    }
 }
 
 /// Adds `n` to `counter`, saturating at [`u64::MAX`].
@@ -94,12 +124,16 @@ impl MetricsHandle {
     /// atomic transaction, which is irrelevant once the stream is idle.
     pub fn snapshot(&self) -> StreamMetrics {
         let ch = self.0.client_hello_record_bytes.load(Ordering::Relaxed);
+        let sh = self.0.server_hello_record_bytes.load(Ordering::Relaxed);
+        let ttfb = self.0.time_to_first_server_byte_us.load(Ordering::Relaxed);
         StreamMetrics {
             bytes_written: self.0.bytes_written.load(Ordering::Relaxed),
             bytes_read: self.0.bytes_read.load(Ordering::Relaxed),
             write_syscalls: self.0.write_syscalls.load(Ordering::Relaxed),
             read_syscalls: self.0.read_syscalls.load(Ordering::Relaxed),
             client_hello_record_bytes: (ch > 0).then_some(ch),
+            server_hello_record_bytes: (sh > 0).then_some(sh),
+            time_to_first_server_byte_us: (ttfb != UNSET_U64).then_some(ttfb),
         }
     }
 }
@@ -132,6 +166,15 @@ pub struct FragmentedStream<S> {
     outbound_prefix: [u8; 6],
     /// Number of valid bytes stored in `outbound_prefix` (`0..=6`).
     outbound_prefix_len: usize,
+    /// First 6 inbound bytes observed, used to parse an initial TLS
+    /// `ServerHello` record header (RFC 8446, Sections 4.1.3 & 5.1).
+    inbound_prefix: [u8; 6],
+    /// Number of valid bytes stored in `inbound_prefix` (`0..=6`).
+    inbound_prefix_len: usize,
+    /// Timestamp of the first non-empty outbound write.
+    first_write_at: Option<Instant>,
+    /// Whether `time_to_first_server_byte_us` has already been latched.
+    first_read_recorded: bool,
 }
 
 impl<S> FragmentedStream<S>
@@ -160,6 +203,10 @@ where
             counters: Arc::new(SharedCounters::default()),
             outbound_prefix: [0; 6],
             outbound_prefix_len: 0,
+            inbound_prefix: [0; 6],
+            inbound_prefix_len: 0,
+            first_write_at: None,
+            first_read_recorded: false,
         })
     }
 
@@ -222,19 +269,49 @@ fn to_u64(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
-/// Parses a 6-byte TLS record + handshake type prefix.
+/// Parses a 6-byte TLS record + handshake type prefix for `expected_hs_type`.
 ///
-/// Per RFC 8446 Section 5.1 & 4.1.2, a `ClientHello` record starts with:
+/// Per RFC 8446 Sections 4.1.2, 4.1.3, and 5.1, an initial handshake record
+/// starts with:
 /// - `0x16` (`ContentType::Handshake`)
 /// - `0x03`, `0x00..=0x03` (`legacy_record_version`)
 /// - 2-byte big-endian `length` (`<= 16,384` bytes)
-/// - `0x01` (`HandshakeType::ClientHello`)
-fn parse_client_hello_record_bytes(prefix: &[u8; 6]) -> Option<u64> {
-    if prefix[0] == 0x16 && prefix[1] == 0x03 && prefix[2] <= 0x03 && prefix[5] == 0x01 {
+/// - `expected_hs_type` (`0x01` = `ClientHello`, `0x02` = `ServerHello`)
+fn parse_tls_handshake_record_bytes(prefix: &[u8; 6], expected_hs_type: u8) -> Option<u64> {
+    if prefix[0] == 0x16 && prefix[1] == 0x03 && prefix[2] <= 0x03 && prefix[5] == expected_hs_type
+    {
         let fragment_len = u64::from(u16::from_be_bytes([prefix[3], prefix[4]]));
         Some(5 + fragment_len)
     } else {
         None
+    }
+}
+
+/// Appends bytes from `data` into a 6-byte prefix buffer and stores the
+/// parsed TLS record wire length into `slot` once all 6 bytes arrive.
+fn observe_tls_header(
+    prefix: &mut [u8; 6],
+    prefix_len: &mut usize,
+    data: &[u8],
+    expected_hs_type: u8,
+    slot: &AtomicU64,
+) {
+    if *prefix_len >= prefix.len() || data.is_empty() {
+        return;
+    }
+    let remaining = prefix.len() - *prefix_len;
+    let take = data.len().min(remaining);
+    if let (Some(src), Some(dst)) = (
+        data.get(..take),
+        prefix.get_mut(*prefix_len..*prefix_len + take),
+    ) {
+        dst.copy_from_slice(src);
+        *prefix_len += take;
+        if *prefix_len == prefix.len() {
+            if let Some(record_bytes) = parse_tls_handshake_record_bytes(prefix, expected_hs_type) {
+                slot.store(record_bytes, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -271,28 +348,19 @@ where
         match Pin::new(&mut this.inner).poll_write(cx, chunk) {
             Poll::Ready(Ok(written)) => {
                 if written > 0 {
+                    if this.first_write_at.is_none() {
+                        this.first_write_at = Some(Instant::now());
+                    }
                     saturating_add(&this.counters.write_syscalls, 1);
                     saturating_add(&this.counters.bytes_written, to_u64(written));
-                    if this.outbound_prefix_len < this.outbound_prefix.len() {
-                        let remaining = this.outbound_prefix.len() - this.outbound_prefix_len;
-                        let take = written.min(remaining);
-                        if let (Some(src), Some(dst)) = (
-                            chunk.get(..take),
-                            this.outbound_prefix
-                                .get_mut(this.outbound_prefix_len..this.outbound_prefix_len + take),
-                        ) {
-                            dst.copy_from_slice(src);
-                            this.outbound_prefix_len += take;
-                            if this.outbound_prefix_len == this.outbound_prefix.len() {
-                                if let Some(record_bytes) =
-                                    parse_client_hello_record_bytes(&this.outbound_prefix)
-                                {
-                                    this.counters
-                                        .client_hello_record_bytes
-                                        .store(record_bytes, Ordering::Relaxed);
-                                }
-                            }
-                        }
+                    if let Some(written_bytes) = chunk.get(..written) {
+                        observe_tls_header(
+                            &mut this.outbound_prefix,
+                            &mut this.outbound_prefix_len,
+                            written_bytes,
+                            0x01,
+                            &this.counters.client_hello_record_bytes,
+                        );
                     }
                     if let Some(d) = this.inter_chunk_delay {
                         this.pending_delay = Some(Box::pin(tokio::time::sleep(d)));
@@ -330,9 +398,32 @@ where
         let before = buf.filled().len();
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
-                let read = buf.filled().len().saturating_sub(before);
+                let filled = buf.filled();
+                let read = filled.len().saturating_sub(before);
                 saturating_add(&this.counters.read_syscalls, 1);
                 saturating_add(&this.counters.bytes_read, to_u64(read));
+                if read > 0 {
+                    if !this.first_read_recorded {
+                        this.first_read_recorded = true;
+                        if let Some(started) = this.first_write_at {
+                            let elapsed_us = u64::try_from(started.elapsed().as_micros())
+                                .unwrap_or(UNSET_U64 - 1)
+                                .min(UNSET_U64 - 1);
+                            this.counters
+                                .time_to_first_server_byte_us
+                                .store(elapsed_us, Ordering::Relaxed);
+                        }
+                    }
+                    if let Some(new_bytes) = filled.get(before..) {
+                        observe_tls_header(
+                            &mut this.inbound_prefix,
+                            &mut this.inbound_prefix_len,
+                            new_bytes,
+                            0x02,
+                            &this.counters.server_hello_record_bytes,
+                        );
+                    }
+                }
                 Poll::Ready(Ok(()))
             }
             other => other,
@@ -510,6 +601,38 @@ mod tests {
         let (received, m) = roundtrip(&fake_hello, 1, None).await?;
         assert_eq!(received, fake_hello);
         assert_eq!(m.client_hello_record_bytes, Some(5 + 0x058E));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn observes_server_hello_record_bytes_and_ttfb() -> anyhow::Result<()> {
+        let (client, mut server) = duplex(4096);
+        let mut stream = FragmentedStream::new(client, 64, None)?;
+
+        let responder = tokio::spawn(async move {
+            let mut req = [0u8; 4];
+            server.read_exact(&mut req).await?;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            // Synthetic TLS 1.3 ServerHello record: 0x16 0x03 0x03 <len=1210> 0x02 ...
+            let mut sh = vec![0x16, 0x03, 0x03, 0x04, 0xBA, 0x02];
+            sh.extend_from_slice(&[0xBB; 20]);
+            server.write_all(&sh).await?;
+            server.shutdown().await?;
+            Ok::<(), io::Error>(())
+        });
+
+        stream.write_all(b"ping").await?;
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await?;
+        responder.await??;
+
+        let m = stream.metrics();
+        assert_eq!(m.server_hello_record_bytes, Some(5 + 0x04BA));
+        assert!(
+            m.time_to_first_server_byte_us.is_some_and(|us| us >= 5_000),
+            "ttfb = {:?}",
+            m.time_to_first_server_byte_us
+        );
         Ok(())
     }
 }

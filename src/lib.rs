@@ -27,7 +27,10 @@
     )
 )]
 
+pub mod batch;
+pub mod diff;
 pub mod net;
+pub mod quic;
 pub mod report;
 pub mod tls;
 
@@ -50,6 +53,24 @@ pub enum MlmtuError {
     /// A diagnostic matrix must run at least once (`repeat >= 1`).
     #[error("invalid repeat count: repeat must be at least 1")]
     InvalidRepeatCount,
+
+    /// The configured QUIC initial IP MTU was below the RFC 9000 Section 14.1
+    /// minimum of 1,228 bytes (1,200-byte UDP payload + 28-byte IPv4/UDP
+    /// headers).
+    #[error("invalid QUIC initial MTU: {0} (must be >= 1228)")]
+    InvalidQuicMtu(u16),
+
+    /// The configured batch concurrency limit was zero.
+    #[error("invalid concurrency: concurrency must be at least 1")]
+    InvalidConcurrency,
+
+    /// QUIC client or transport configuration error.
+    #[error("QUIC configuration error: {0}")]
+    QuicConfig(String),
+
+    /// Failed to parse or compare a serialized `mlmtu` report.
+    #[error("report parse error: {0}")]
+    ReportParse(String),
 
     /// Target hostname resolution failed, timed out, or returned no address
     /// matching the requested IP family.

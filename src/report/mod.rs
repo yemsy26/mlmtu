@@ -25,24 +25,25 @@
 //! binary-searches any transition to pinpoint the breaking chunk threshold.
 //!
 //! The report can be rendered as a table ([`ProbeMatrixReport::render_table`])
-//! or serialised to JSON through its [`serde::Serialize`] implementation.
+//! or serialised to JSON through its [`serde::Serialize`] implementation, or
+//! exported as OASIS SARIF 2.1.0 via [`sarif`].
+
+pub mod sarif;
 
 use std::fmt;
 use std::time::Duration;
 
 use comfy_table::presets::UTF8_FULL_CONDENSED;
 use comfy_table::{ContentArrangement, Table};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use crate::quic::{QuicMatrixReport, QuicVerdict};
 use crate::tls::{
-    execute_tls_probe, FailureKind, HandshakeTelemetry, KeyExchangeProfile, ProbeConfig,
+    execute_tls_probe, FailureKind, HandshakeTelemetry, HybridGroup, KeyExchangeProfile,
+    ProbeConfig,
 };
 use crate::MlmtuError;
 
-/// IANA name of the hybrid group (draft-ietf-tls-ecdhe-mlkem, FIPS 203).
-const HYBRID_GROUP: &str = "X25519MLKEM768";
-/// IANA name of the classic group (RFC 8446, Section 4.2.7).
-const CLASSIC_GROUP: &str = "X25519";
 /// Canonical descending TCP write caps probed during `--sweep`.
 const CANONICAL_SWEEP_CHUNKS: [usize; 7] = [1400, 1200, 1024, 768, 512, 256, 128];
 /// Stop binary search once `pass_hi - fail_lo <= SWEEP_TOLERANCE_BYTES`.
@@ -53,9 +54,8 @@ const MAX_BINARY_SEARCH_STEPS: usize = 8;
 /// Deterministic diagnosis derived only from the four matrix handshakes.
 ///
 /// A hybrid probe counts as successful only if the handshake completed
-/// **and** `rustls` reported `X25519MLKEM768` (IANA `0x11EC`) as the
-/// negotiated group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+/// **and** `rustls` reported the requested hybrid `NamedGroup` as negotiated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DiagnosticVerdict {
     /// Both the unsegmented and the segmented hybrid handshakes negotiated
     /// `X25519MLKEM768`.
@@ -88,16 +88,37 @@ pub enum DiagnosticVerdict {
 }
 
 impl DiagnosticVerdict {
-    /// Classifies the four matrix outcomes. Pure and deterministic.
+    /// Classifies the four matrix outcomes for `X25519MLKEM768` / `X25519`.
+    /// Pure and deterministic.
     pub fn from_evidence(
         baseline_classic: &HandshakeTelemetry,
         hybrid_pqc_full: &HandshakeTelemetry,
         hybrid_pqc_fragmented: &HandshakeTelemetry,
         browser_like_fallback: &HandshakeTelemetry,
     ) -> Self {
+        Self::from_evidence_for_group(
+            HybridGroup::X25519MlKem768,
+            baseline_classic,
+            hybrid_pqc_full,
+            hybrid_pqc_fragmented,
+            browser_like_fallback,
+        )
+    }
+
+    /// Classifies the four matrix outcomes for the given [`HybridGroup`].
+    pub fn from_evidence_for_group(
+        group: HybridGroup,
+        baseline_classic: &HandshakeTelemetry,
+        hybrid_pqc_full: &HandshakeTelemetry,
+        hybrid_pqc_fragmented: &HandshakeTelemetry,
+        browser_like_fallback: &HandshakeTelemetry,
+    ) -> Self {
+        let hybrid_name = group.hybrid_iana_name();
+        let classic_name = group.classic_iana_name();
+
         match (
-            negotiated(hybrid_pqc_full, HYBRID_GROUP),
-            negotiated(hybrid_pqc_fragmented, HYBRID_GROUP),
+            negotiated(hybrid_pqc_full, hybrid_name),
+            negotiated(hybrid_pqc_fragmented, hybrid_name),
         ) {
             (true, true) => return Self::PqcReadyAndFragmentResilient,
             (true, false) => return Self::MiddleboxFragmentationSuspected,
@@ -113,9 +134,9 @@ impl DiagnosticVerdict {
             };
         }
 
-        if negotiated(browser_like_fallback, CLASSIC_GROUP) {
+        if negotiated(browser_like_fallback, classic_name) {
             // A ClientHello of hybrid size crossed the path and the server
-            // chose X25519: the server lacks ML-KEM support.
+            // chose the paired classic group: the server lacks ML-KEM support.
             return Self::ClassicOnlyNoPqcSupport;
         }
         if browser_like_fallback.succeeded {
@@ -128,6 +149,17 @@ impl DiagnosticVerdict {
             Self::LargeClientHelloBlocked
         } else {
             Self::Inconclusive
+        }
+    }
+
+    /// Ordered health rank for regression diffing (higher = healthier).
+    pub fn health_rank(self) -> u8 {
+        match self {
+            Self::PqcReadyAndFragmentResilient => 4,
+            Self::ClassicOnlyNoPqcSupport => 3,
+            Self::MiddleboxFragmentationSuspected => 2,
+            Self::LargeClientHelloBlocked => 1,
+            Self::EndpointUnreachableOrTlsError | Self::Inconclusive => 0,
         }
     }
 
@@ -165,7 +197,7 @@ fn silent_failure(t: &HandshakeTelemetry) -> bool {
 }
 
 /// One segmented hybrid probe executed during a chunk-size sweep.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SweepStep {
     /// TCP write cap, in bytes, used for this probe.
     pub chunk_size: usize,
@@ -179,14 +211,14 @@ pub struct SweepStep {
 /// 512, 256, 128` bytes) and, upon encountering a failure, binary-searches
 /// the interval between the lowest passing cap and highest failing cap down
 /// to a 16-byte window.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SweepReport {
     /// Ordered sequence of segmented hybrid probes executed.
     pub steps: Vec<SweepStep>,
-    /// Smallest tested chunk size that successfully negotiated
-    /// `X25519MLKEM768`, if any.
+    /// Smallest tested chunk size that successfully negotiated the hybrid
+    /// group, if any.
     pub min_passing_chunk_bytes: Option<usize>,
-    /// Largest tested chunk size that failed to negotiate `X25519MLKEM768`,
+    /// Largest tested chunk size that failed to negotiate the hybrid group,
     /// if any.
     pub max_failing_chunk_bytes: Option<usize>,
 }
@@ -198,6 +230,8 @@ pub struct ProbeMatrixConfig {
     pub target_host: String,
     /// TCP endpoint, as `host:port` or `ip:port`.
     pub target_addr: String,
+    /// Hybrid PQC group family to evaluate (default: `X25519MLKEM768`).
+    pub group: HybridGroup,
     /// Maximum bytes per TCP write in the segmented hybrid probe. Must be
     /// greater than `0`.
     pub mtu_chunk_size: usize,
@@ -218,7 +252,7 @@ pub struct ProbeMatrixConfig {
 }
 
 /// Results of the four-handshake diagnostic matrix.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeMatrixReport {
     /// `mlmtu` crate version that produced the report.
     pub tool_version: String,
@@ -226,30 +260,41 @@ pub struct ProbeMatrixReport {
     pub target_host: String,
     /// TCP endpoint used for all probes.
     pub target_addr: String,
+    /// Hybrid PQC group family audited.
+    #[serde(default)]
+    pub hybrid_group: HybridGroup,
     /// TCP write cap, in bytes, used by `hybrid_pqc_fragmented`.
     pub mtu_chunk_size: usize,
     /// Number of complete matrix runs executed (`>= 1`).
+    #[serde(default = "default_one")]
     pub runs: usize,
     /// `true` if every repetition produced the same [`DiagnosticVerdict`].
+    #[serde(default = "default_true")]
     pub verdict_consistent: bool,
     /// Per-run verdicts in execution order (length equals `runs`).
+    #[serde(default)]
     pub run_verdicts: Vec<DiagnosticVerdict>,
-    /// `X25519` probe without artificial segmentation (from the final run).
-    pub baseline_classic: HandshakeTelemetry,
-    /// `X25519MLKEM768` probe without artificial segmentation (from the final
+    /// Classic ECDHE probe without artificial segmentation (from the final
     /// run).
+    pub baseline_classic: HandshakeTelemetry,
+    /// Hybrid PQC probe without artificial segmentation (from the final run).
     pub hybrid_pqc_full: HandshakeTelemetry,
-    /// `X25519MLKEM768` probe with `max_chunk_size = Some(mtu_chunk_size)`
-    /// (from the final run).
+    /// Hybrid PQC probe with `max_chunk_size = Some(mtu_chunk_size)` (from
+    /// the final run).
     pub hybrid_pqc_fragmented: HandshakeTelemetry,
-    /// Browser-style `X25519MLKEM768` + `X25519` probe without artificial
+    /// Browser-style `[hybrid, classic]` probe without artificial
     /// segmentation (from the final run).
     pub browser_like_fallback: HandshakeTelemetry,
     /// Exact `ClientHello` TLS record overhead (`hybrid - classic`) when
     /// both `ClientHello` headers were observed, otherwise falls back to
-    /// `hybrid_pqc_full.bytes_sent - baseline_classic.bytes_sent`. Dominated
-    /// by the 1,184-byte ML-KEM-768 encapsulation key (FIPS 203).
+    /// `hybrid_pqc_full.bytes_sent - baseline_classic.bytes_sent`.
     pub client_hello_overhead_bytes: i64,
+    /// Exact `ServerHello` TLS record overhead (`hybrid - classic`) when
+    /// both `ServerHello` headers were observed, otherwise `0`. Dominated
+    /// by the ML-KEM ciphertext (1,088 B for ML-KEM-768, 1,568 B for
+    /// ML-KEM-1024, FIPS 203).
+    #[serde(default)]
+    pub server_hello_overhead_bytes: i64,
     /// Deterministic diagnosis (or [`DiagnosticVerdict::Inconclusive`] if
     /// repeated runs disagreed).
     pub verdict: DiagnosticVerdict,
@@ -257,7 +302,63 @@ pub struct ProbeMatrixReport {
     pub verdict_summary: String,
     /// Optional chunk-size threshold sweep results (`None` unless `sweep`
     /// was enabled and the unsegmented hybrid handshake succeeded).
+    #[serde(default)]
     pub sweep: Option<SweepReport>,
+}
+
+fn default_one() -> usize {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Combined TCP + QUIC report produced by `--proto both`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DualProtoReport {
+    /// `mlmtu` crate version.
+    pub tool_version: String,
+    /// Target hostname (SNI).
+    pub target_host: String,
+    /// Resolved IP:port used for both TCP and UDP probes.
+    pub target_addr: String,
+    /// TCP TLS 1.3 diagnostic matrix report.
+    pub tcp: ProbeMatrixReport,
+    /// QUIC / HTTP/3 UDP diagnostic matrix report.
+    pub quic: QuicMatrixReport,
+}
+
+impl DualProtoReport {
+    /// Combined CLI exit code: `1` if either protocol is unreachable or
+    /// inconclusive, else `2` if either reports PQC degradation/blocking,
+    /// else `0`.
+    pub fn exit_code(&self) -> u8 {
+        let a = self.tcp.verdict.exit_code();
+        let b = self.quic.verdict.exit_code();
+        if a == 1 || b == 1 {
+            1
+        } else if a == 2 || b == 2 {
+            2
+        } else {
+            0
+        }
+    }
+
+    /// Renders both the TCP and QUIC tables sequentially.
+    pub fn render_table(&self) -> String {
+        format!("{}\n{}", self.tcp.render_table(), self.quic.render_table())
+    }
+}
+
+/// Helper for converting [`QuicVerdict`] into an ordered health rank.
+pub fn quic_health_rank(v: QuicVerdict) -> u8 {
+    match v {
+        QuicVerdict::QuicPqcReady => 3,
+        QuicVerdict::QuicClassicOnlyNoPqcSupport => 2,
+        QuicVerdict::QuicHybridBlockedOrDropped => 1,
+        QuicVerdict::QuicUnreachableOrError | QuicVerdict::Inconclusive => 0,
+    }
 }
 
 /// Runs the diagnostic matrix (`config.repeat` times) and optional chunk
@@ -294,29 +395,22 @@ pub async fn run_probe_matrix(config: ProbeMatrixConfig) -> Result<ProbeMatrixRe
     let mut reports = Vec::with_capacity(config.repeat);
     for _ in 0..config.repeat {
         let baseline_classic =
-            execute_tls_probe(make_probe(KeyExchangeProfile::ClassicX25519, None, None)).await?;
-        let hybrid_pqc_full = execute_tls_probe(make_probe(
-            KeyExchangeProfile::HybridX25519MlKem768,
-            None,
-            None,
-        ))
-        .await?;
+            execute_tls_probe(make_probe(config.group.classic_profile(), None, None)).await?;
+        let hybrid_pqc_full =
+            execute_tls_probe(make_probe(config.group.hybrid_profile(), None, None)).await?;
         let hybrid_pqc_fragmented = execute_tls_probe(make_probe(
-            KeyExchangeProfile::HybridX25519MlKem768,
+            config.group.hybrid_profile(),
             Some(config.mtu_chunk_size),
             config.inter_chunk_delay,
         ))
         .await?;
-        let browser_like_fallback = execute_tls_probe(make_probe(
-            KeyExchangeProfile::BrowserLikeHybridWithFallback,
-            None,
-            None,
-        ))
-        .await?;
+        let browser_like_fallback =
+            execute_tls_probe(make_probe(config.group.browser_like_profile(), None, None)).await?;
 
-        reports.push(ProbeMatrixReport::from_probes(
+        reports.push(ProbeMatrixReport::from_probes_for_group(
             config.target_host.clone(),
             config.target_addr.clone(),
+            config.group,
             config.mtu_chunk_size,
             [
                 baseline_classic,
@@ -331,7 +425,7 @@ pub async fn run_probe_matrix(config: ProbeMatrixConfig) -> Result<ProbeMatrixRe
 
     if config.sweep
         && report.verdict_consistent
-        && negotiated(&report.hybrid_pqc_full, HYBRID_GROUP)
+        && negotiated(&report.hybrid_pqc_full, config.group.hybrid_iana_name())
     {
         report.sweep = Some(
             run_chunk_sweep(
@@ -356,6 +450,8 @@ async fn run_chunk_sweep<F>(
 where
     F: Fn(KeyExchangeProfile, Option<usize>, Option<Duration>) -> ProbeConfig,
 {
+    let hybrid_profile = config.group.hybrid_profile();
+    let hybrid_name = config.group.hybrid_iana_name();
     let mut steps = Vec::new();
     let mut min_passing: Option<usize> = None;
     let mut max_failing: Option<usize> = None;
@@ -366,12 +462,12 @@ where
 
     for chunk in CANONICAL_SWEEP_CHUNKS {
         let telemetry = execute_tls_probe(make_probe(
-            KeyExchangeProfile::HybridX25519MlKem768,
+            hybrid_profile,
             Some(chunk),
             config.inter_chunk_delay,
         ))
         .await?;
-        let ok = negotiated(&telemetry, HYBRID_GROUP);
+        let ok = negotiated(&telemetry, hybrid_name);
         steps.push(SweepStep {
             chunk_size: chunk,
             telemetry,
@@ -396,12 +492,12 @@ where
                 break;
             }
             let telemetry = execute_tls_probe(make_probe(
-                KeyExchangeProfile::HybridX25519MlKem768,
+                hybrid_profile,
                 Some(mid),
                 config.inter_chunk_delay,
             ))
             .await?;
-            let ok = negotiated(&telemetry, HYBRID_GROUP);
+            let ok = negotiated(&telemetry, hybrid_name);
             steps.push(SweepStep {
                 chunk_size: mid,
                 telemetry,
@@ -456,14 +552,32 @@ fn outcome(t: &HandshakeTelemetry) -> String {
 }
 
 impl ProbeMatrixReport {
-    /// Assembles a single-run report from already-executed probes, computing
-    /// the exact `ClientHello` overhead, verdict, and summary.
-    ///
-    /// `probes` is `[baseline_classic, hybrid_pqc_full,
-    /// hybrid_pqc_fragmented, browser_like_fallback]`.
+    /// Assembles a single-run `X25519MLKEM768` report from already-executed
+    /// probes.
     pub fn from_probes(
         target_host: String,
         target_addr: String,
+        mtu_chunk_size: usize,
+        probes: [HandshakeTelemetry; 4],
+    ) -> Self {
+        Self::from_probes_for_group(
+            target_host,
+            target_addr,
+            HybridGroup::X25519MlKem768,
+            mtu_chunk_size,
+            probes,
+        )
+    }
+
+    /// Assembles a single-run report for `hybrid_group`, computing exact
+    /// `ClientHello` and `ServerHello` overheads, verdict, and summary.
+    ///
+    /// `probes` is `[baseline_classic, hybrid_pqc_full,
+    /// hybrid_pqc_fragmented, browser_like_fallback]`.
+    pub fn from_probes_for_group(
+        target_host: String,
+        target_addr: String,
+        hybrid_group: HybridGroup,
         mtu_chunk_size: usize,
         probes: [HandshakeTelemetry; 4],
     ) -> Self {
@@ -477,7 +591,15 @@ impl ProbeMatrixReport {
             _ => to_i64(hybrid_pqc_full.bytes_sent)
                 .saturating_sub(to_i64(baseline_classic.bytes_sent)),
         };
-        let verdict = DiagnosticVerdict::from_evidence(
+        let server_hello_overhead_bytes = match (
+            hybrid_pqc_full.server_hello_bytes,
+            baseline_classic.server_hello_bytes,
+        ) {
+            (Some(h), Some(c)) => to_i64(h).saturating_sub(to_i64(c)),
+            _ => 0,
+        };
+        let verdict = DiagnosticVerdict::from_evidence_for_group(
+            hybrid_group,
             &baseline_classic,
             &hybrid_pqc_full,
             &hybrid_pqc_fragmented,
@@ -489,15 +611,17 @@ impl ProbeMatrixReport {
             &hybrid_pqc_fragmented,
             &browser_like_fallback,
         );
+        let h_name = hybrid_group.hybrid_iana_name();
+        let c_name = hybrid_group.classic_iana_name();
         let verdict_summary = match verdict {
             DiagnosticVerdict::PqcReadyAndFragmentResilient => format!(
-                "X25519MLKEM768 was negotiated both unsegmented ({} B in {} TCP writes) and \
+                "{h_name} was negotiated both unsegmented ({} B in {} TCP writes) and \
                  segmented at {mtu_chunk_size} B ({} B in {} TCP writes). The hybrid ClientHello \
-                 overhead was {client_hello_overhead_bytes:+} B relative to the X25519 baseline.",
+                 overhead was {client_hello_overhead_bytes:+} B relative to the {c_name} baseline.",
                 h.bytes_sent, h.write_syscalls, f.bytes_sent, f.write_syscalls
             ),
             DiagnosticVerdict::MiddleboxFragmentationSuspected => format!(
-                "The unsegmented hybrid handshake negotiated X25519MLKEM768 ({} B in {} TCP \
+                "The unsegmented hybrid handshake negotiated {h_name} ({} B in {} TCP \
                  writes), but the same handshake segmented at {mtu_chunk_size} B failed after \
                  {} B in {} TCP writes ({}). This pattern is consistent with a path element \
                  that mishandles a multi-segment ClientHello.",
@@ -508,15 +632,15 @@ impl ProbeMatrixReport {
                 failure(f)
             ),
             DiagnosticVerdict::ClassicOnlyNoPqcSupport => format!(
-                "The browser-style offer ({} B sent, ML-KEM-768 share included) completed with \
-                 X25519, so a hybrid-sized ClientHello crosses the path; the hybrid-only offer \
-                 failed ({}). The server does not negotiate X25519MLKEM768.",
+                "The browser-style offer ({} B sent, ML-KEM share included) completed with \
+                 {c_name}, so a hybrid-sized ClientHello crosses the path; the {h_name}-only \
+                 offer failed ({}). The server does not negotiate {h_name}.",
                 b.bytes_sent,
                 failure(h)
             ),
             DiagnosticVerdict::LargeClientHelloBlocked => format!(
-                "The X25519 baseline succeeded ({} B sent), but both offers carrying the \
-                 ML-KEM-768 share failed without a TLS alert (hybrid-only after {} B: {}; \
+                "The {c_name} baseline succeeded ({} B sent), but both offers carrying the \
+                 ML-KEM share failed without a TLS alert (hybrid-only after {} B: {}; \
                  browser-style after {} B: {}). This is consistent with a path element that \
                  drops or stalls large ClientHello messages, not with server-side rejection.",
                 c.bytes_sent,
@@ -526,7 +650,7 @@ impl ProbeMatrixReport {
                 failure(b)
             ),
             DiagnosticVerdict::EndpointUnreachableOrTlsError => format!(
-                "The X25519 baseline failed ({}) and no other handshake succeeded.",
+                "The {c_name} baseline failed ({}) and no other handshake succeeded.",
                 failure(c)
             ),
             DiagnosticVerdict::Inconclusive => format!(
@@ -543,6 +667,7 @@ impl ProbeMatrixReport {
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             target_host,
             target_addr,
+            hybrid_group,
             mtu_chunk_size,
             runs: 1,
             verdict_consistent: true,
@@ -552,6 +677,7 @@ impl ProbeMatrixReport {
             hybrid_pqc_fragmented,
             browser_like_fallback,
             client_hello_overhead_bytes,
+            server_hello_overhead_bytes,
             verdict,
             verdict_summary,
             sweep: None,
@@ -600,18 +726,18 @@ impl ProbeMatrixReport {
         table
             .load_preset(UTF8_FULL_CONDENSED)
             .set_content_arrangement(ContentArrangement::Dynamic)
-            .set_width(170)
+            .set_width(180)
             .set_header(vec![
                 "Test",
                 "Offered Groups",
                 "Status",
                 "Negotiated Group",
-                "ClientHello (B)",
-                "Bytes Sent",
+                "CH / SH (B)",
+                "TX / RX (B)",
                 "TCP Writes",
+                "TTFB (ms)",
                 "Latency (ms)",
                 "Failure Kind",
-                "Failure Reason",
             ]);
 
         let fragmented_label = format!("Hybrid PQC ({} B)", self.mtu_chunk_size);
@@ -622,20 +748,26 @@ impl ProbeMatrixReport {
             ("Browser-style (full)", &self.browser_like_fallback),
         ];
         for (label, t) in rows {
+            let ch = t
+                .client_hello_bytes
+                .map_or_else(|| "-".into(), |b| b.to_string());
+            let sh = t
+                .server_hello_bytes
+                .map_or_else(|| "-".into(), |b| b.to_string());
             table.add_row(vec![
                 label.to_string(),
                 t.profile_requested.offered_groups().to_string(),
                 if t.succeeded { "PASS" } else { "FAIL" }.to_string(),
                 t.negotiated_kx_group.clone().unwrap_or_else(|| "-".into()),
-                t.client_hello_bytes
-                    .map_or_else(|| "-".into(), |b| b.to_string()),
-                t.bytes_sent.to_string(),
+                format!("{ch} / {sh}"),
+                format!("{} / {}", t.bytes_sent, t.bytes_received),
                 t.write_syscalls.to_string(),
+                t.time_to_first_server_byte_us
+                    .map_or_else(|| "-".into(), |us| format!("{:.2}", us as f64 / 1000.0)),
                 format!("{:.2}", t.handshake_duration_us as f64 / 1000.0),
                 t.failure_kind
                     .as_ref()
                     .map_or_else(|| "-".into(), ToString::to_string),
-                t.failure_reason.clone().unwrap_or_else(|| "-".into()),
             ]);
         }
 
@@ -650,13 +782,23 @@ impl ProbeMatrixReport {
             String::new()
         };
 
+        let server_overhead = if self.server_hello_overhead_bytes != 0 {
+            format!(
+                " | ServerHello overhead: {:+} B",
+                self.server_hello_overhead_bytes
+            )
+        } else {
+            String::new()
+        };
+
         let mut out = format!(
-            "mlmtu v{} | target {} ({}) | segmentation cap {} B{runs_suffix}\n{table}\n\
-             ClientHello overhead (hybrid - classic): {:+} B\n\
+            "mlmtu v{} | target {} ({}) | group {} | segmentation cap {} B{runs_suffix}\n{table}\n\
+             ClientHello overhead (hybrid - classic): {:+} B{server_overhead}\n\
              Verdict: {}\n{}\n",
             self.tool_version,
             self.target_host,
             self.target_addr,
+            self.hybrid_group,
             self.mtu_chunk_size,
             self.client_hello_overhead_bytes,
             self.verdict,
@@ -718,6 +860,9 @@ mod tests {
     use DiagnosticVerdict::*;
     use KeyExchangeProfile::*;
 
+    const HYBRID_GROUP: &str = "X25519MLKEM768";
+    const CLASSIC_GROUP: &str = "X25519";
+
     /// Synthetic outcome: `Ok(group)` or `Err(kind)`.
     type Outcome = Result<&'static str, FailureKind>;
 
@@ -735,8 +880,11 @@ mod tests {
             handshake_duration_us: 1500,
             bytes_sent: 1500,
             client_hello_bytes: Some(1427),
-            bytes_received: 0,
+            bytes_received: 2800,
+            server_hello_bytes: Some(1215),
             write_syscalls: 2,
+            read_syscalls: 3,
+            time_to_first_server_byte_us: Some(400),
             failure_reason: kind.as_ref().map(|_| "simulated failure".to_string()),
             failure_kind: kind,
         }
@@ -942,8 +1090,9 @@ mod tests {
         let table = report.render_table();
         for needle in [
             "Offered Groups",
-            "ClientHello (B)",
+            "CH / SH (B)",
             "TCP Writes",
+            "TTFB (ms)",
             "Failure Kind",
             "Browser-style (full)",
             "Verdict:",
@@ -963,6 +1112,7 @@ mod tests {
         ProbeMatrixConfig {
             target_host: "localhost".into(),
             target_addr: addr.to_string(),
+            group: HybridGroup::X25519MlKem768,
             mtu_chunk_size: 256,
             inter_chunk_delay: delay,
             timeout: Duration::from_secs(5),

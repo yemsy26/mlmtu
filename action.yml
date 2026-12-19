@@ -1,0 +1,195 @@
+name: "mlmtu Hybrid PQC TLS & QUIC Auditor"
+description: "Audit TLS 1.3 & QUIC hybrid post-quantum (FIPS 203) resilience under TCP segmentation, batch targets, and SARIF output"
+author: "yemsy26"
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  target:
+    description: "Target hostname (SNI) or IP literal (mutually exclusive with `file`)."
+    required: false
+    default: ""
+  file:
+    description: "Path to newline-delimited target file for batch scanning."
+    required: false
+    default: ""
+  port:
+    description: "Target TCP/UDP port."
+    required: false
+    default: "443"
+  proto:
+    description: "Transport protocol to audit: tcp, quic, or both."
+    required: false
+    default: "tcp"
+  group:
+    description: "Hybrid PQC group: x25519mlkem768, secp256r1mlkem768, or secp384r1mlkem1024."
+    required: false
+    default: "x25519mlkem768"
+  mtu-chunk:
+    description: "TCP write chunk cap in bytes for segmented hybrid probe."
+    required: false
+    default: "512"
+  quic-initial-mtu:
+    description: "Initial QUIC IP-layer MTU in bytes (>= 1228)."
+    required: false
+    default: "1228"
+  delay-ms:
+    description: "Optional inter-chunk pause in milliseconds for segmented TCP probes."
+    required: false
+    default: ""
+  timeout-ms:
+    description: "Per-probe timeout in milliseconds."
+    required: false
+    default: "5000"
+  repeat:
+    description: "Number of TCP matrix runs for consensus (>= 1)."
+    required: false
+    default: "1"
+  sweep:
+    description: "Enable descending chunk-size threshold sweep (true/false)."
+    required: false
+    default: "false"
+  concurrency:
+    description: "Maximum concurrent targets for `--file` batch audits."
+    required: false
+    default: "4"
+  format:
+    description: "Output format: table, json, or sarif."
+    required: false
+    default: "table"
+  output-file:
+    description: "Optional file path to write stdout (e.g. mlmtu.sarif or report.json)."
+    required: false
+    default: ""
+  insecure:
+    description: "Skip X.509 certificate chain validation (lab/self-signed only)."
+    required: false
+    default: "false"
+  version:
+    description: "Release tag to download (e.g. v0.3.0) or `source` to build from action checkout."
+    required: false
+    default: "v0.3.0"
+
+outputs:
+  exit-code:
+    description: "mlmtu process exit code (0 = PQC ready, 2 = degraded/blocked, 1 = unreachable/error)."
+    value: ${{ steps.run-mlmtu.outputs.exit_code }}
+  output-file:
+    description: "Path to written output file, if `output-file` was provided."
+    value: ${{ inputs.output-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install mlmtu binary
+      id: install
+      shell: bash
+      env:
+        MLMTU_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        BIN_DIR="${RUNNER_TEMP}/mlmtu-bin"
+        mkdir -p "${BIN_DIR}"
+
+        if [ "${MLMTU_VERSION}" = "source" ]; then
+          cargo build --release --locked --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml"
+          cp "${GITHUB_ACTION_PATH}/target/release/mlmtu"* "${BIN_DIR}/"
+          echo "bin=${BIN_DIR}/mlmtu" >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+
+        OS="$(uname -s)"
+        ARCH="$(uname -m)"
+        case "${OS}:${ARCH}" in
+          Linux:x86_64)  TARGET="x86_64-unknown-linux-gnu"; EXT="tar.gz" ;;
+          Darwin:arm64)  TARGET="aarch64-apple-darwin"; EXT="tar.gz" ;;
+          Darwin:x86_64) TARGET="x86_64-apple-darwin"; EXT="tar.gz" ;;
+          MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64) TARGET="x86_64-pc-windows-msvc"; EXT="zip" ;;
+          *)
+            echo "No prebuilt archive for ${OS}/${ARCH}; building from source..."
+            cargo build --release --locked --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml"
+            cp "${GITHUB_ACTION_PATH}/target/release/mlmtu"* "${BIN_DIR}/"
+            echo "bin=${BIN_DIR}/mlmtu" >> "${GITHUB_OUTPUT}"
+            exit 0
+            ;;
+        esac
+
+        ARCHIVE="mlmtu-${MLMTU_VERSION}-${TARGET}.${EXT}"
+        BASE_URL="https://github.com/yemsy26/mlmtu/releases/download/${MLMTU_VERSION}"
+        WORK="${RUNNER_TEMP}/mlmtu-dl"
+        mkdir -p "${WORK}"
+        cd "${WORK}"
+
+        curl -fsSL -o "${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+        curl -fsSL -o SHA256SUMS "${BASE_URL}/SHA256SUMS"
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          grep " ${ARCHIVE}\$" SHA256SUMS | sha256sum -c -
+        else
+          grep " ${ARCHIVE}\$" SHA256SUMS | shasum -a 256 -c -
+        fi
+
+        if [ "${EXT}" = "tar.gz" ]; then
+          tar -xzf "${ARCHIVE}"
+          cp "mlmtu-${MLMTU_VERSION}-${TARGET}/mlmtu" "${BIN_DIR}/mlmtu"
+          chmod +x "${BIN_DIR}/mlmtu"
+          echo "bin=${BIN_DIR}/mlmtu" >> "${GITHUB_OUTPUT}"
+        else
+          unzip -q "${ARCHIVE}" -d unpacked
+          cp unpacked/mlmtu.exe "${BIN_DIR}/mlmtu.exe"
+          echo "bin=${BIN_DIR}/mlmtu.exe" >> "${GITHUB_OUTPUT}"
+        fi
+
+    - name: Run mlmtu audit
+      id: run-mlmtu
+      shell: bash
+      env:
+        MLMTU_BIN: ${{ steps.install.outputs.bin }}
+        IN_TARGET: ${{ inputs.target }}
+        IN_FILE: ${{ inputs.file }}
+        IN_PORT: ${{ inputs.port }}
+        IN_PROTO: ${{ inputs.proto }}
+        IN_GROUP: ${{ inputs.group }}
+        IN_MTU_CHUNK: ${{ inputs.mtu-chunk }}
+        IN_QUIC_MTU: ${{ inputs.quic-initial-mtu }}
+        IN_DELAY_MS: ${{ inputs.delay-ms }}
+        IN_TIMEOUT_MS: ${{ inputs.timeout-ms }}
+        IN_REPEAT: ${{ inputs.repeat }}
+        IN_SWEEP: ${{ inputs.sweep }}
+        IN_CONCURRENCY: ${{ inputs.concurrency }}
+        IN_FORMAT: ${{ inputs.format }}
+        IN_OUTPUT_FILE: ${{ inputs.output-file }}
+        IN_INSECURE: ${{ inputs.insecure }}
+      run: |
+        set -euo pipefail
+        ARGS=(
+          --port "${IN_PORT}"
+          --proto "${IN_PROTO}"
+          --group "${IN_GROUP}"
+          --mtu-chunk "${IN_MTU_CHUNK}"
+          --quic-initial-mtu "${IN_QUIC_MTU}"
+          --timeout-ms "${IN_TIMEOUT_MS}"
+          --repeat "${IN_REPEAT}"
+          --concurrency "${IN_CONCURRENCY}"
+          --format "${IN_FORMAT}"
+        )
+        [ -n "${IN_TARGET}" ] && ARGS+=(--target "${IN_TARGET}")
+        [ -n "${IN_FILE}" ] && ARGS+=(--file "${IN_FILE}")
+        [ -n "${IN_DELAY_MS}" ] && ARGS+=(--delay-ms "${IN_DELAY_MS}")
+        [ "${IN_SWEEP}" = "true" ] && ARGS+=(--sweep)
+        [ "${IN_INSECURE}" = "true" ] && ARGS+=(--insecure)
+
+        set +e
+        if [ -n "${IN_OUTPUT_FILE}" ]; then
+          "${MLMTU_BIN}" "${ARGS[@]}" > "${IN_OUTPUT_FILE}"
+          CODE=$?
+        else
+          "${MLMTU_BIN}" "${ARGS[@]}"
+          CODE=$?
+        fi
+        set -e
+
+        echo "exit_code=${CODE}" >> "${GITHUB_OUTPUT}"
+        exit "${CODE}"

@@ -9,6 +9,6 @@
 pub mod probe;
 
 pub use probe::{
-    execute_tls_probe, FailureKind, HandshakeTelemetry, KeyExchangeProfile, NoCertVerification,
-    ProbeConfig,
+    execute_tls_probe, FailureKind, HandshakeTelemetry, HybridGroup, KeyExchangeProfile,
+    NoCertVerification, ProbeConfig,
 };

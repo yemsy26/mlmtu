@@ -12,11 +12,12 @@ Hybrid post-quantum key agreement (`X25519MLKEM768`, IANA `NamedGroup` `0x11EC`,
 
 Although RFC 8446 Section 5.1 explicitly allows TLS records and handshake messages to span multiple TCP segments, legacy firewalls, WAFs, load balancers, and DPI middleboxes frequently assume a `ClientHello` fits inside the first TCP packet and drop, reset, or stall connections when **ClientHello fragmentation** across TCP segments occurs.
 
-`mlmtu` isolates this failure mode by executing a deterministic three-probe matrix against a single resolved endpoint IP:
+`mlmtu` separates server-side PQC support from path/middlebox interference by executing a deterministic four-probe matrix against a single resolved endpoint IP:
 
-1. **Classic baseline** — TLS 1.3 offering only `X25519` (`0x001D`), unsegmented.
-2. **Hybrid PQC (full)** — TLS 1.3 offering only `X25519MLKEM768` (`0x11EC`), unsegmented.
+1. **Classic baseline** — TLS 1.3 offering only `X25519` (`0x001D`), unsegmented (small `ClientHello`).
+2. **Hybrid PQC (full)** — TLS 1.3 offering only `X25519MLKEM768` (`0x11EC`), unsegmented (large `ClientHello`).
 3. **Hybrid PQC (segmented)** — TLS 1.3 offering only `X25519MLKEM768` (`0x11EC`), with every outbound TCP write capped at `--mtu-chunk` bytes (and optional `--delay-ms` pacing).
+4. **Browser-style (full)** — TLS 1.3 offering `X25519MLKEM768` with `X25519` fallback (mirroring Chrome/Firefox defaults). If a classic-only server negotiates `X25519`, the large `ClientHello` crossed the path (`ClassicOnlyNoPqcSupport`); if both large offers fail silently without a TLS alert (`PeerReset`, `PeerEof`, or `Timeout`), the path itself is blocking large `ClientHello` flights (`LargeClientHelloBlocked`).
 
 ## Example Output
 
@@ -24,14 +25,15 @@ Although RFC 8446 Section 5.1 explicitly allows TLS records and handshake messag
 
 ```text
 $ mlmtu --target cloudflare.com
-mlmtu v0.1.0 | target cloudflare.com (104.16.132.229:443) | segmentation cap 512 B
-┌──────────────────────────────┬────────────────┬────────┬──────────────────┬────────────┬──────────────┬──────────────┬────────────────┐
-│ Test                         ┆ Offered Group  ┆ Status ┆ Negotiated Group ┆ Bytes Sent ┆ TCP Segments ┆ Latency (ms) ┆ Failure Reason │
-╞══════════════════════════════╪════════════════╪════════╪══════════════════╪════════════╪══════════════╪══════════════╪════════════════╡
-│ Classic baseline             ┆ X25519         ┆ PASS   ┆ X25519           ┆ 317        ┆ 3            ┆ 72.22        ┆ -              │
-│ Hybrid PQC (full)            ┆ X25519MLKEM768 ┆ PASS   ┆ X25519MLKEM768   ┆ 1501       ┆ 3            ┆ 50.62        ┆ -              │
-│ Hybrid PQC (segmented 512 B) ┆ X25519MLKEM768 ┆ PASS   ┆ X25519MLKEM768   ┆ 1501       ┆ 5            ┆ 53.01        ┆ -              │
-└──────────────────────────────┴────────────────┴────────┴──────────────────┴────────────┴──────────────┴──────────────┴────────────────┘
+mlmtu v0.2.0 | target cloudflare.com (104.16.133.229:443) | segmentation cap 512 B
+┌──────────────────────────────┬────────────────────────┬────────┬──────────────────┬────────────┬────────────┬──────────────┬──────────────┬────────────────┐
+│ Test                         ┆ Offered Groups         ┆ Status ┆ Negotiated Group ┆ Bytes Sent ┆ TCP Writes ┆ Latency (ms) ┆ Failure Kind ┆ Failure Reason │
+╞══════════════════════════════╪════════════════════════╪════════╪══════════════════╪════════════╪════════════╪══════════════╪══════════════╪════════════════╡
+│ Classic baseline             ┆ X25519                 ┆ PASS   ┆ X25519           ┆ 317        ┆ 3          ┆ 74.95        ┆ -            ┆ -              │
+│ Hybrid PQC (full)            ┆ X25519MLKEM768         ┆ PASS   ┆ X25519MLKEM768   ┆ 1501       ┆ 3          ┆ 54.81        ┆ -            ┆ -              │
+│ Hybrid PQC (segmented 512 B) ┆ X25519MLKEM768         ┆ PASS   ┆ X25519MLKEM768   ┆ 1501       ┆ 5          ┆ 51.02        ┆ -            ┆ -              │
+│ Browser-style (full)         ┆ X25519MLKEM768, X25519 ┆ PASS   ┆ X25519MLKEM768   ┆ 1539       ┆ 3          ┆ 49.79        ┆ -            ┆ -              │
+└──────────────────────────────┴────────────────────────┴────────┴──────────────────┴────────────┴────────────┴──────────────┴──────────────┴────────────────┘
 ClientHello overhead (hybrid - classic, client bytes): +1184 B
 Verdict: PqcReadyAndFragmentResilient
 X25519MLKEM768 was negotiated both unsegmented (1501 B in 3 TCP writes) and segmented at 512 B (1501 B in 5 TCP writes). The hybrid handshake sent +1184 B relative to the X25519 baseline.
@@ -41,9 +43,9 @@ X25519MLKEM768 was negotiated both unsegmented (1501 B in 3 TCP writes) and segm
 
 ```json
 {
-  "tool_version": "0.1.0",
-  "target_host": "cloudflare.com",
-  "target_addr": "104.16.132.229:443",
+  "tool_version": "0.2.0",
+  "target_host": "google.com",
+  "target_addr": "142.251.35.110:443",
   "mtu_chunk_size": 512,
   "baseline_classic": {
     "profile_requested": "ClassicX25519",
@@ -51,11 +53,12 @@ X25519MLKEM768 was negotiated both unsegmented (1501 B in 3 TCP writes) and segm
     "negotiated_kx_group": "X25519",
     "negotiated_cipher_suite": "TLS13_AES_256_GCM_SHA384",
     "protocol_version": "TLSv1_3",
-    "handshake_duration_us": 75009,
-    "bytes_sent": 317,
-    "bytes_received": 2878,
+    "handshake_duration_us": 76185,
+    "bytes_sent": 313,
+    "bytes_received": 5174,
     "write_syscalls": 3,
-    "failure_reason": null
+    "failure_reason": null,
+    "failure_kind": null
   },
   "hybrid_pqc_full": {
     "profile_requested": "HybridX25519MlKem768",
@@ -63,11 +66,12 @@ X25519MLKEM768 was negotiated both unsegmented (1501 B in 3 TCP writes) and segm
     "negotiated_kx_group": "X25519MLKEM768",
     "negotiated_cipher_suite": "TLS13_AES_256_GCM_SHA384",
     "protocol_version": "TLSv1_3",
-    "handshake_duration_us": 47987,
-    "bytes_sent": 1501,
-    "bytes_received": 3965,
+    "handshake_duration_us": 36050,
+    "bytes_sent": 1497,
+    "bytes_received": 6262,
     "write_syscalls": 3,
-    "failure_reason": null
+    "failure_reason": null,
+    "failure_kind": null
   },
   "hybrid_pqc_fragmented": {
     "profile_requested": "HybridX25519MlKem768",
@@ -75,15 +79,29 @@ X25519MLKEM768 was negotiated both unsegmented (1501 B in 3 TCP writes) and segm
     "negotiated_kx_group": "X25519MLKEM768",
     "negotiated_cipher_suite": "TLS13_AES_256_GCM_SHA384",
     "protocol_version": "TLSv1_3",
-    "handshake_duration_us": 52612,
-    "bytes_sent": 1501,
-    "bytes_received": 3965,
+    "handshake_duration_us": 38382,
+    "bytes_sent": 1497,
+    "bytes_received": 6262,
     "write_syscalls": 5,
-    "failure_reason": null
+    "failure_reason": null,
+    "failure_kind": null
+  },
+  "browser_like_fallback": {
+    "profile_requested": "BrowserLikeHybridWithFallback",
+    "succeeded": true,
+    "negotiated_kx_group": "X25519MLKEM768",
+    "negotiated_cipher_suite": "TLS13_AES_256_GCM_SHA384",
+    "protocol_version": "TLSv1_3",
+    "handshake_duration_us": 67044,
+    "bytes_sent": 1535,
+    "bytes_received": 6262,
+    "write_syscalls": 3,
+    "failure_reason": null,
+    "failure_kind": null
   },
   "client_hello_overhead_bytes": 1184,
   "verdict": "PqcReadyAndFragmentResilient",
-  "verdict_summary": "X25519MLKEM768 was negotiated both unsegmented (1501 B in 3 TCP writes) and segmented at 512 B (1501 B in 5 TCP writes). The hybrid handshake sent +1184 B relative to the X25519 baseline."
+  "verdict_summary": "X25519MLKEM768 was negotiated both unsegmented (1497 B in 3 TCP writes) and segmented at 512 B (1497 B in 5 TCP writes). The hybrid handshake sent +1184 B relative to the X25519 baseline."
 }
 ```
 
@@ -126,7 +144,7 @@ Prebuilt binaries for Linux (`x86_64`), Windows (`x86_64`), and macOS (`x86_64` 
 | Exit Code | Meaning | Verdicts |
 | --- | --- | --- |
 | `0` | **PQC Ready & Fragment Resilient** | `PqcReadyAndFragmentResilient` |
-| `2` | **PQC Unsupported or Middlebox Segmentation Block** | `MiddleboxFragmentationSuspected`, `ClassicOnlyNoPqcSupport` |
+| `2` | **PQC Unsupported or Middlebox / Large-ClientHello Block** | `MiddleboxFragmentationSuspected`, `LargeClientHelloBlocked`, `ClassicOnlyNoPqcSupport` |
 | `1` | **Unreachable / Runtime Error** | `EndpointUnreachableOrTlsError`, `Inconclusive`, DNS/CLI/config error |
 
 ```bash
@@ -136,23 +154,25 @@ mlmtu --target api.example.com --mtu-chunk 512 --delay-ms 10 --json > pqc-audit.
 
 ## Architecture & Methodology
 
-- **Zero custom cryptography:** All TLS 1.3 framing, `X25519`, and `ML-KEM-768` (**FIPS 203**) operations are delegated to `rustls` (`0.23`) backed exclusively by `aws-lc-rs` (`ring` is absent from the dependency tree). Each probe builds a `CryptoProvider` whose `kx_groups` contains a single group (`X25519` or `X25519MLKEM768`) and restricts protocol versions to TLS 1.3 only, preventing silent downgrade to TLS 1.2 or classic fallback.
-- **Single-IP resolution:** The CLI resolves `--target` once before running the matrix so all three handshakes hit the same backend IP instead of drifting across round-robin DNS records.
+- **Zero custom cryptography:** All TLS 1.3 framing, `X25519`, and `ML-KEM-768` (**FIPS 203**) operations are delegated to `rustls` (`0.23`) backed exclusively by `aws-lc-rs` (`ring` is absent from the dependency tree). Each probe builds a `CryptoProvider` with an explicit `kx_groups` list (`[X25519]`, `[X25519MLKEM768]`, or `[X25519MLKEM768, X25519]`) and restricts protocol versions to TLS 1.3 only, preventing silent downgrade to TLS 1.2.
+- **Typed failure classification (`FailureKind`):** Inspects `rustls::Error` (wrapped inside `std::io::Error`) and OS `io::ErrorKind` to distinguish explicit TLS alerts (`TlsAlert`) from silent path failures (`PeerReset`, `PeerEof`, `Timeout`), certificate errors (`CertificateRejected`), and TCP connect failures (`TcpConnect`).
+- **Single-IP resolution:** The CLI resolves `--target` once before running the matrix so all four handshakes hit the same backend IP instead of drifting across round-robin DNS records.
 - **Instrumented TCP segmentation (`FragmentedStream`):** Wraps `tokio::net::TcpStream` with `TCP_NODELAY` enabled to suppress Nagle coalescing. Each `AsyncWrite::poll_write` caps the slice passed to the inner socket at `max_chunk_size` bytes and optionally arms a non-blocking `tokio::time::Sleep` before the next write.
-- **Failure-resilient telemetry (`MetricsHandle`):** Counters (`bytes_written`, `bytes_read`, `write_syscalls`, `read_syscalls`) are stored in lock-free `Arc`-shared atomics, so byte and segment counts remain available even when `TlsConnector::connect` consumes and drops the stream on a TLS alert, TCP reset, or timeout.
+- **Failure-resilient telemetry (`MetricsHandle`):** Counters (`bytes_written`, `bytes_read`, `write_syscalls`, `read_syscalls`) are stored in lock-free `Arc`-shared atomics, so byte and write counts remain available even when `TlsConnector::connect` consumes and drops the stream on a TLS alert, TCP reset, or timeout.
 - **Strict safety invariants:** `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and compile-time denial of `unwrap_used`, `expect_used`, `panic`, `todo`, and `unimplemented` outside `#[cfg(test)]`.
 
 ## Scope & Limitations
 
 - **Layer 4 TCP segmentation vs. Layer 3 IP fragmentation:** `mlmtu` operates strictly in user space over standard TCP sockets (Layer 4). Capping write sizes with `TCP_NODELAY` encourages the OS TCP stack to emit smaller TCP segments (simulating a lower path MSS and multi-segment TLS `ClientHello` delivery), **not** IPv4/IPv6 datagram fragmentation (Layer 3). Testing actual IP-level fragmentation or PMTUD black holes (ICMP `Fragmentation Needed` / `Packet Too Big` drops) requires raw sockets or kernel-level interface MTU configuration.
-- **Kernel & NIC coalescing:** Even with `TCP_NODELAY` enabled, OS TCP stacks, virtualised NICs, or TSO/GSO offload engines can occasionally coalesce back-to-back writes when the congestion window is open or retransmissions occur. Passing `--delay-ms` (e.g. `--delay-ms 10`) spaces writes in time so consecutive chunks are flushed as distinct segments. The `TCP Segments` column reports `write_syscalls` observed at the `AsyncWrite` boundary.
-- **Evidence-only verdicts:** Verdicts are derived strictly from the three sequential handshakes. Transient packet loss, rate limiting, or anycast route shifts between probes can affect individual handshakes; re-running the matrix confirms reproducibility.
+- **Kernel & NIC coalescing:** Even with `TCP_NODELAY` enabled, OS TCP stacks, virtualised NICs, or TSO/GSO offload engines can occasionally coalesce back-to-back writes when the congestion window is open or retransmissions occur. Passing `--delay-ms` (e.g. `--delay-ms 10`) spaces writes in time so consecutive chunks are flushed as distinct segments. The `TCP Writes` column reports `write_syscalls` observed at the `AsyncWrite` boundary.
+- **Evidence-only verdicts:** Verdicts are derived strictly from the four sequential handshakes. Transient packet loss, rate limiting, or anycast route shifts between probes can affect individual handshakes; re-running the matrix confirms reproducibility.
 - **`--insecure` flag:** Disables X.509 trust-chain and hostname checks (RFC 8446, Section 4.4.2.4) while still verifying the `CertificateVerify` handshake signature (Section 4.4.3) via `aws-lc-rs`. Never treat an `--insecure` run as authenticating the peer.
 
 ## Security & Contributing
 
 - Security policy and responsible disclosure: [SECURITY.md](SECURITY.md)
 - Contributing guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Release history: [CHANGELOG.md](CHANGELOG.md)
 
 ## License
 

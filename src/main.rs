@@ -1,9 +1,9 @@
 //! `mlmtu` command-line interface.
 //!
-//! Runs a three-handshake TLS 1.3 diagnostic matrix (classic `X25519`,
-//! unsegmented hybrid `X25519MLKEM768`, and TCP-segmented `X25519MLKEM768`)
-//! against a target endpoint and prints either a summary table or structured
-//! JSON.
+//! Runs a four-handshake TLS 1.3 diagnostic matrix (classic `X25519`,
+//! unsegmented hybrid `X25519MLKEM768`, TCP-segmented `X25519MLKEM768`, and
+//! browser-style `X25519MLKEM768` + `X25519` fallback) against a target
+//! endpoint and prints either a summary table or structured JSON.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(

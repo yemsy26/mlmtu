@@ -19,6 +19,7 @@
 //! cryptographic primitive.
 
 use std::fmt;
+use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,10 +34,13 @@ use tokio_rustls::TlsConnector;
 use crate::net::{FragmentedStream, StreamMetrics};
 use crate::MlmtuError;
 
-/// Key exchange group offered by the probe in the `supported_groups` and
+/// Key exchange groups offered by the probe in the `supported_groups` and
 /// `key_share` extensions of the `ClientHello` (RFC 8446, Sections 4.2.7
-/// and 4.2.8). Exactly one group is offered per probe, so the server must
-/// either accept it or abort the handshake.
+/// and 4.2.8).
+///
+/// The single-group profiles force the server to either accept that group
+/// or abort the handshake; [`Self::BrowserLikeHybridWithFallback`] lets a
+/// server without ML-KEM support fall back to `X25519`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum KeyExchangeProfile {
     /// Classic elliptic-curve Diffie-Hellman over Curve25519
@@ -47,37 +51,60 @@ pub enum KeyExchangeProfile {
     /// FIPS 203). The client key share carries a 1,184-byte ML-KEM-768
     /// encapsulation key plus a 32-byte X25519 public key.
     HybridX25519MlKem768,
+    /// Browser-style offer: `X25519MLKEM768` preferred, `X25519` as
+    /// fallback, in the same `ClientHello` (preference order per RFC 8446,
+    /// Section 4.2.7), mirroring current Chrome and Firefox defaults. The
+    /// `ClientHello` is as large as the hybrid-only offer, but a server
+    /// without ML-KEM support can still complete the handshake with
+    /// `X25519`, directly or via `HelloRetryRequest` (Section 4.1.4).
+    BrowserLikeHybridWithFallback,
 }
 
 impl KeyExchangeProfile {
-    /// Returns the IANA TLS `NamedGroup` code point of this profile
-    /// (RFC 8446, Section 4.2.7).
+    /// Returns the IANA TLS `NamedGroup` code point of this profile's most
+    /// preferred group (RFC 8446, Section 4.2.7).
     pub fn iana_code_point(self) -> u16 {
         match self {
             Self::ClassicX25519 => 0x001D,
-            Self::HybridX25519MlKem768 => 0x11EC,
+            Self::HybridX25519MlKem768 | Self::BrowserLikeHybridWithFallback => 0x11EC,
         }
     }
 
-    /// Returns the IANA registry name of this profile's `NamedGroup`.
+    /// Returns the IANA registry name of this profile's most preferred
+    /// `NamedGroup`.
     pub fn iana_name(self) -> &'static str {
         match self {
             Self::ClassicX25519 => "X25519",
+            Self::HybridX25519MlKem768 | Self::BrowserLikeHybridWithFallback => "X25519MLKEM768",
+        }
+    }
+
+    /// Returns every offered group, in preference order, as a
+    /// human-readable label (e.g. `"X25519MLKEM768, X25519"`).
+    pub fn offered_groups(self) -> &'static str {
+        match self {
+            Self::ClassicX25519 => "X25519",
             Self::HybridX25519MlKem768 => "X25519MLKEM768",
+            Self::BrowserLikeHybridWithFallback => "X25519MLKEM768, X25519",
         }
     }
 
     /// Builds a [`CryptoProvider`] derived from
-    /// [`aws_lc_rs::default_provider`] whose `kx_groups` contains only this
-    /// profile's group. Cipher suites, signature verification algorithms
-    /// and randomness remain those of the `aws-lc-rs` default provider.
+    /// [`aws_lc_rs::default_provider`] whose `kx_groups` contains exactly
+    /// this profile's groups, in preference order. Cipher suites, signature
+    /// verification algorithms and randomness remain those of the
+    /// `aws-lc-rs` default provider.
     pub fn crypto_provider(self) -> CryptoProvider {
-        let group = match self {
-            Self::ClassicX25519 => aws_lc_rs::kx_group::X25519,
-            Self::HybridX25519MlKem768 => aws_lc_rs::kx_group::X25519MLKEM768,
+        let kx_groups = match self {
+            Self::ClassicX25519 => vec![aws_lc_rs::kx_group::X25519],
+            Self::HybridX25519MlKem768 => vec![aws_lc_rs::kx_group::X25519MLKEM768],
+            Self::BrowserLikeHybridWithFallback => vec![
+                aws_lc_rs::kx_group::X25519MLKEM768,
+                aws_lc_rs::kx_group::X25519,
+            ],
         };
         CryptoProvider {
-            kx_groups: vec![group],
+            kx_groups,
             ..aws_lc_rs::default_provider()
         }
     }
@@ -85,7 +112,80 @@ impl KeyExchangeProfile {
 
 impl fmt::Display for KeyExchangeProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.iana_name())
+        f.write_str(self.offered_groups())
+    }
+}
+
+/// Machine-readable cause of a failed probe.
+///
+/// The distinction between a TLS alert and a transport-level failure is
+/// diagnostically decisive: an alert (RFC 8446, Section 6) proves the
+/// `ClientHello` reached a TLS endpoint that parsed and rejected it, whereas
+/// a reset, premature EOF or timeout without any alert is consistent with a
+/// path element discarding or truncating the flight.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(tag = "kind")]
+pub enum FailureKind {
+    /// The TCP connection could not be established (e.g. refused, unroutable).
+    TcpConnect,
+    /// The probe deadline expired during TCP connect or the TLS handshake.
+    Timeout,
+    /// The peer sent a fatal TLS alert (RFC 8446, Section 6.2).
+    TlsAlert {
+        /// Alert description as reported by `rustls`, e.g. `"HandshakeFailure"`.
+        alert: String,
+    },
+    /// The connection was reset or aborted by the peer or a path element.
+    PeerReset,
+    /// The peer closed the connection before the handshake completed,
+    /// without sending a TLS alert.
+    PeerEof,
+    /// The server certificate was rejected by the client verifier
+    /// (RFC 8446, Section 4.4.2.4).
+    CertificateRejected,
+    /// Any other TLS or I/O error (see `failure_reason` for details).
+    Other,
+}
+
+impl FailureKind {
+    /// Returns `true` for transport-level failures that carried no TLS
+    /// alert: [`Self::PeerReset`], [`Self::PeerEof`] and [`Self::Timeout`].
+    pub fn is_silent_transport_failure(&self) -> bool {
+        matches!(self, Self::PeerReset | Self::PeerEof | Self::Timeout)
+    }
+
+    /// Classifies a handshake error returned by `tokio-rustls`, which wraps
+    /// [`rustls::Error`] inside [`io::Error`] values.
+    fn from_handshake_error(err: &io::Error) -> Self {
+        if let Some(tls) = err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        {
+            return match tls {
+                rustls::Error::AlertReceived(alert) => Self::TlsAlert {
+                    alert: format!("{alert:?}"),
+                },
+                rustls::Error::InvalidCertificate(_) => Self::CertificateRejected,
+                _ => Self::Other,
+            };
+        }
+        match err.kind() {
+            io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe => Self::PeerReset,
+            io::ErrorKind::UnexpectedEof => Self::PeerEof,
+            io::ErrorKind::TimedOut => Self::Timeout,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl fmt::Display for FailureKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TlsAlert { alert } => write!(f, "TlsAlert({alert})"),
+            other => fmt::Debug::fmt(other, f),
+        }
     }
 }
 
@@ -145,12 +245,15 @@ pub struct HandshakeTelemetry {
     /// Human-readable cause of failure (TCP error, TLS alert, or timeout);
     /// `None` on success.
     pub failure_reason: Option<String>,
+    /// Machine-readable classification of the failure; `None` on success.
+    pub failure_kind: Option<FailureKind>,
 }
 
 impl HandshakeTelemetry {
     /// Builds a failed-probe record preserving the given wire counters.
     fn failure(
         profile: KeyExchangeProfile,
+        kind: FailureKind,
         reason: String,
         metrics: StreamMetrics,
         handshake_duration_us: u128,
@@ -166,6 +269,7 @@ impl HandshakeTelemetry {
             bytes_received: metrics.bytes_read,
             write_syscalls: metrics.write_syscalls,
             failure_reason: Some(reason),
+            failure_kind: Some(kind),
         }
     }
 }
@@ -271,9 +375,10 @@ fn build_client_config(config: &ProbeConfig) -> Result<ClientConfig, MlmtuError>
 /// `Ok(HandshakeTelemetry { succeeded: false, .. })`, with the bytes and
 /// writes that reached the socket before the failure preserved.
 ///
-/// The probe offers only TLS 1.3 and only the group selected by
+/// The probe offers only TLS 1.3 and only the groups selected by
 /// [`ProbeConfig::profile`]. `TCP_NODELAY` is enabled so that each
-/// fragment is handed to the network without Nagle coalescing.
+/// fragment is handed to the network without Nagle coalescing. Failures
+/// are classified in [`HandshakeTelemetry::failure_kind`].
 ///
 /// # Errors
 ///
@@ -302,6 +407,7 @@ pub async fn execute_tls_probe(config: ProbeConfig) -> Result<HandshakeTelemetry
         Ok(Err(e)) => {
             return Ok(HandshakeTelemetry::failure(
                 profile,
+                FailureKind::TcpConnect,
                 format!("TCP connect to {} failed: {e}", config.target_addr),
                 StreamMetrics::default(),
                 0,
@@ -310,6 +416,7 @@ pub async fn execute_tls_probe(config: ProbeConfig) -> Result<HandshakeTelemetry
         Err(_) => {
             return Ok(HandshakeTelemetry::failure(
                 profile,
+                FailureKind::Timeout,
                 format!(
                     "timeout: TCP connect to {} exceeded {} ms",
                     config.target_addr,
@@ -350,16 +457,19 @@ pub async fn execute_tls_probe(config: ProbeConfig) -> Result<HandshakeTelemetry
                 bytes_received: wire.bytes_read,
                 write_syscalls: wire.write_syscalls,
                 failure_reason: None,
+                failure_kind: None,
             }
         }
         Ok(Err(e)) => HandshakeTelemetry::failure(
             profile,
+            FailureKind::from_handshake_error(&e),
             format!("TLS handshake failed: {e}"),
             wire,
             handshake_duration_us,
         ),
         Err(_) => HandshakeTelemetry::failure(
             profile,
+            FailureKind::Timeout,
             format!(
                 "timeout: TLS handshake did not complete within the {} ms deadline",
                 config.timeout.as_millis()
@@ -492,6 +602,13 @@ mod tests {
         assert!(t.bytes_sent > 1200, "bytes_sent = {}", t.bytes_sent);
         assert!(t.failure_reason.is_some());
         assert!(t.negotiated_kx_group.is_none());
+        // The server parsed the ClientHello and rejected it with an alert.
+        assert_eq!(
+            t.failure_kind,
+            Some(FailureKind::TlsAlert {
+                alert: "HandshakeFailure".into()
+            })
+        );
         Ok(())
     }
 
@@ -519,6 +636,7 @@ mod tests {
         assert!(t.bytes_sent > 0);
         let reason = t.failure_reason.unwrap_or_default();
         assert!(reason.contains("timeout"), "reason = {reason}");
+        assert_eq!(t.failure_kind, Some(FailureKind::Timeout));
         Ok(())
     }
 
@@ -533,6 +651,59 @@ mod tests {
             (0, 0, 0)
         );
         assert!(t.failure_reason.is_some());
+        assert_eq!(t.failure_kind, Some(FailureKind::TcpConnect));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_like_profile_falls_back_to_x25519_on_classic_server() -> anyhow::Result<()> {
+        let addr = spawn_classic_only_server().await?;
+        let t = execute_tls_probe(config(
+            addr,
+            KeyExchangeProfile::BrowserLikeHybridWithFallback,
+        ))
+        .await?;
+        assert!(t.succeeded, "{:?}", t.failure_reason);
+        assert_eq!(t.negotiated_kx_group.as_deref(), Some("X25519"));
+        // The offer still carried the ML-KEM-768 share, so it is large.
+        assert!(t.bytes_sent > 1200, "bytes_sent = {}", t.bytes_sent);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_like_profile_prefers_hybrid_on_pqc_server() -> anyhow::Result<()> {
+        let addr = spawn_pqc_server().await?;
+        let t = execute_tls_probe(config(
+            addr,
+            KeyExchangeProfile::BrowserLikeHybridWithFallback,
+        ))
+        .await?;
+        assert!(t.succeeded, "{:?}", t.failure_reason);
+        assert_eq!(t.negotiated_kx_group.as_deref(), Some("X25519MLKEM768"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_close_without_alert_is_classified_as_silent_failure() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut tcp, _)) = listener.accept().await {
+                // Read part of the ClientHello, then drop the socket.
+                let mut header = [0u8; 5];
+                let _ = tcp.read_exact(&mut header).await;
+            }
+        });
+
+        let t = execute_tls_probe(config(addr, KeyExchangeProfile::HybridX25519MlKem768)).await?;
+        assert!(!t.succeeded);
+        let kind = t.failure_kind.clone().unwrap_or(FailureKind::Other);
+        assert!(
+            matches!(kind, FailureKind::PeerReset | FailureKind::PeerEof),
+            "kind = {kind:?}, reason = {:?}",
+            t.failure_reason
+        );
+        assert!(kind.is_silent_transport_failure());
         Ok(())
     }
 
@@ -565,5 +736,27 @@ mod tests {
             assert_eq!(u16::from(provider.kx_groups[0].name()), code);
             assert_eq!(profile.iana_code_point(), code);
         }
+
+        let browser = KeyExchangeProfile::BrowserLikeHybridWithFallback.crypto_provider();
+        let codes: Vec<u16> = browser
+            .kx_groups
+            .iter()
+            .map(|g| u16::from(g.name()))
+            .collect();
+        assert_eq!(codes, vec![0x11EC, 0x001D]);
+    }
+
+    #[test]
+    fn failure_kind_serializes_with_tag() -> anyhow::Result<()> {
+        let alert = serde_json::to_value(FailureKind::TlsAlert {
+            alert: "HandshakeFailure".into(),
+        })?;
+        assert_eq!(alert["kind"], "TlsAlert");
+        assert_eq!(alert["alert"], "HandshakeFailure");
+        assert_eq!(
+            serde_json::to_value(FailureKind::Timeout)?["kind"],
+            "Timeout"
+        );
+        Ok(())
     }
 }

@@ -21,6 +21,7 @@ Run the full verification suite before opening a pull request:
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
 
 Verify that `ring` has not been pulled into the dependency graph:
@@ -31,5 +32,5 @@ cargo tree -e all --target all -i ring
 
 ## Pull Requests
 
-- Keep changes focused and include deterministic unit or integration tests (`tokio::io::duplex` or local loopback `TcpListener` servers—no tests that depend on live internet hosts).
+- Keep changes focused and include deterministic unit or integration tests (`tokio::io::duplex`, local loopback `TcpListener`/`UdpSocket` servers, or golden JSON fixtures under `tests/fixtures/`—no tests that depend on live internet hosts).
 - Do not open public issues or pull requests for security vulnerabilities; see [SECURITY.md](SECURITY.md).

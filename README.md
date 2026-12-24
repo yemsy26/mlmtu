@@ -21,33 +21,50 @@ Hybrid post-quantum key agreement (`X25519MLKEM768`, IANA `0x11EC`; `secp256r1ML
 
 ## Example Output
 
-### Dual-protocol audit (`--proto both`)
+### Dual-protocol audit (`--proto both --alpn h2,http/1.1 --test-resumption --quic-sweep`)
 
 ```text
-$ mlmtu --target cloudflare.com -4 --proto both
-mlmtu v0.3.0 | target cloudflare.com (104.16.132.229:443) | group X25519MLKEM768 | segmentation cap 512 B
+$ mlmtu --target cloudflare.com -4 --proto both --alpn h2,http/1.1 --test-resumption --quic-sweep
+mlmtu v0.5.0 | target cloudflare.com (104.16.133.229:443) | group X25519MLKEM768 | segmentation cap 512 B
 ┌──────────────────────┬────────────────────────┬────────┬──────────────────┬─────────────┬─────────────┬────────────┬───────────┬──────────────┬──────────────┐
 │ Test                 ┆ Offered Groups         ┆ Status ┆ Negotiated Group ┆ CH / SH (B) ┆ TX / RX (B) ┆ TCP Writes ┆ TTFB (ms) ┆ Latency (ms) ┆ Failure Kind │
 ╞══════════════════════╪════════════════════════╪════════╪══════════════════╪═════════════╪═════════════╪════════════╪═══════════╪══════════════╪══════════════╡
-│ Classic baseline     ┆ X25519                 ┆ PASS   ┆ X25519           ┆ 237 / 127   ┆ 317 / 2877  ┆ 3          ┆ 43.92     ┆ 117.30       ┆ -            │
-│ Hybrid PQC (full)    ┆ X25519MLKEM768         ┆ PASS   ┆ X25519MLKEM768   ┆ 1421 / 1215 ┆ 1501 / 3965 ┆ 3          ┆ 40.32     ┆ 68.06        ┆ -            │
-│ Hybrid PQC (512 B)   ┆ X25519MLKEM768         ┆ PASS   ┆ X25519MLKEM768   ┆ 1421 / 1215 ┆ 1501 / 3965 ┆ 5          ┆ 42.85     ┆ 67.19        ┆ -            │
-│ Browser-style (full) ┆ X25519MLKEM768, X25519 ┆ PASS   ┆ X25519MLKEM768   ┆ 1459 / 1215 ┆ 1539 / 3964 ┆ 3          ┆ 58.69     ┆ 85.79        ┆ -            │
+│ Classic baseline     ┆ X25519                 ┆ PASS   ┆ X25519           ┆ 255 / 127   ┆ 335 / 2886  ┆ 3          ┆ 37.45     ┆ 71.43        ┆ -            │
+│ Hybrid PQC (full)    ┆ X25519MLKEM768         ┆ PASS   ┆ X25519MLKEM768   ┆ 1439 / 1215 ┆ 1519 / 3975 ┆ 3          ┆ 36.62     ┆ 50.01        ┆ -            │
+│ Hybrid PQC (512 B)   ┆ X25519MLKEM768         ┆ PASS   ┆ X25519MLKEM768   ┆ 1439 / 1215 ┆ 1519 / 3974 ┆ 5          ┆ 37.01     ┆ 50.59        ┆ -            │
+│ Browser-style (full) ┆ X25519MLKEM768, X25519 ┆ PASS   ┆ X25519MLKEM768   ┆ 1477 / 1215 ┆ 1557 / 3974 ┆ 3          ┆ 36.22     ┆ 48.40        ┆ -            │
 └──────────────────────┴────────────────────────┴────────┴──────────────────┴─────────────┴─────────────┴────────────┴───────────┴──────────────┴──────────────┘
 ClientHello overhead (hybrid - classic): +1184 B | ServerHello overhead: +1088 B
+Server cert chain: 3 certs (2558 B DER) | ALPN: h2
 Verdict: PqcReadyAndFragmentResilient
-X25519MLKEM768 was negotiated both unsegmented (1501 B in 3 TCP writes) and segmented at 512 B (1501 B in 5 TCP writes). The hybrid ClientHello overhead was +1184 B relative to the X25519 baseline.
+X25519MLKEM768 was negotiated both unsegmented (1519 B in 3 TCP writes) and segmented at 512 B (1519 B in 5 TCP writes). The hybrid ClientHello overhead was +1184 B relative to the X25519 baseline.
 
-mlmtu v0.3.0 | QUIC/UDP target cloudflare.com (104.16.132.229:443) | group X25519MLKEM768 | initial MTU 1228 B
-┌────────────────────┬────────────────────────┬────────┬──────────────────┬───────────────┬──────────┬───────┬──────┬───────────┬──────────────┬──────────────┐
-│ QUIC Test          ┆ Offered Groups         ┆ Status ┆ Negotiated Group ┆ UDP TX (dg/B) ┆ Initials ┆ Retry ┆ Lost ┆ TTFB (ms) ┆ Latency (ms) ┆ Failure Kind │
-╞════════════════════╪════════════════════════╪════════╪══════════════════╪═══════════════╪══════════╪═══════╪══════╪═══════════╪══════════════╪══════════════╡
-│ Classic QUIC       ┆ X25519                 ┆ PASS   ┆ X25519           ┆ 2 / 2400      ┆ 2        ┆ no    ┆ 0    ┆ 40.40     ┆ 72.31        ┆ -            │
-│ Hybrid PQC QUIC    ┆ X25519MLKEM768         ┆ PASS   ┆ X25519MLKEM768   ┆ 4 / 3725      ┆ 3        ┆ no    ┆ 0    ┆ 41.75     ┆ 71.16        ┆ -            │
-│ Browser-style QUIC ┆ X25519MLKEM768, X25519 ┆ PASS   ┆ X25519MLKEM768   ┆ 4 / 3725      ┆ 3        ┆ no    ┆ 0    ┆ 39.68     ┆ 65.78        ┆ -            │
-└────────────────────┴────────────────────────┴────────┴──────────────────┴───────────────┴──────────┴───────┴──────┴───────────┴──────────────┴──────────────┘
+TLS 1.3 PSK resumption: PqcResumed | ticket=yes | CH 1477 B -> 1712 B | kind=Resumed | group=X25519MLKEM768
+TLS 1.3 PSK resumption succeeded with X25519MLKEM768 (ClientHello grew from 1477 B to 1712 B).
+
+mlmtu v0.5.0 | QUIC/UDP target cloudflare.com (104.16.133.229:443) | group X25519MLKEM768 | initial MTU 1228 B
+┌────────────────────┬────────────────────────┬────────┬──────────────────┬───────────────┬──────────┬───────┬──────────┬───────────┬──────────────┬──────────────┐
+│ QUIC Test          ┆ Offered Groups         ┆ Status ┆ Negotiated Group ┆ UDP TX (dg/B) ┆ Initials ┆ Retry ┆ Lost/PTO ┆ TTFB (ms) ┆ Latency (ms) ┆ Failure Kind │
+╞════════════════════╪════════════════════════╪════════╪══════════════════╪═══════════════╪══════════╪═══════╪══════════╪═══════════╪══════════════╪══════════════╡
+│ Classic QUIC       ┆ X25519                 ┆ PASS   ┆ X25519           ┆ 2 / 2400      ┆ 2        ┆ no    ┆ 0 / 0    ┆ 36.22     ┆ 50.66        ┆ -            │
+│ Hybrid PQC QUIC    ┆ X25519MLKEM768         ┆ PASS   ┆ X25519MLKEM768   ┆ 4 / 3723      ┆ 3        ┆ no    ┆ 0 / 0    ┆ 35.25     ┆ 50.78        ┆ -            │
+│ Browser-style QUIC ┆ X25519MLKEM768, X25519 ┆ PASS   ┆ X25519MLKEM768   ┆ 4 / 3723      ┆ 3        ┆ no    ┆ 0 / 0    ┆ 33.73     ┆ 48.22        ┆ -            │
+└────────────────────┴────────────────────────┴────────┴──────────────────┴───────────────┴──────────┴───────┴──────────┴───────────┴──────────────┴──────────────┘
 QUIC Verdict: QuicPqcReady
-X25519MLKEM768 was negotiated over QUIC/UDP (4 datagrams / 3725 B sent, 3 Initial packets, 0 lost) vs classic baseline (2 datagrams / 2400 B).
+X25519MLKEM768 was negotiated over QUIC/UDP (4 datagrams / 3723 B sent, 3 Initial packets, 0 lost) vs classic baseline (2 datagrams / 2400 B).
+
+QUIC MTU sweep:
+┌────────────┬────────────────┬────────┬──────────┬──────────────┬──────────────┐
+│ IP MTU (B) ┆ UDP Max TX (B) ┆ Status ┆ Initials ┆ Latency (ms) ┆ Failure Kind │
+╞════════════╪════════════════╪════════╪══════════╪══════════════╪══════════════╡
+│ 1228       ┆ 1200           ┆ PASS   ┆ 4        ┆ 48.63        ┆ -            │
+│ 1280       ┆ 1252           ┆ PASS   ┆ 4        ┆ 49.06        ┆ -            │
+│ 1350       ┆ 1322           ┆ PASS   ┆ 4        ┆ 48.17        ┆ -            │
+│ 1420       ┆ 1392           ┆ PASS   ┆ 4        ┆ 48.20        ┆ -            │
+│ 1492       ┆ 1464           ┆ PASS   ┆ 4        ┆ 53.25        ┆ -            │
+│ 1500       ┆ 1472           ┆ PASS   ┆ 4        ┆ 49.27        ┆ -            │
+└────────────┴────────────────┴────────┴──────────┴──────────────┴──────────────┘
+Functional QUIC MTU ceiling: passes up to 1500 B (UDP payload 1472 B; no MTU drops observed)
 ```
 
 ## Installation & Usage
@@ -147,7 +164,7 @@ mlmtu diff baseline.json today.json --format sarif > regressions.sarif
 | Exit Code | Meaning | Verdicts / Modes |
 | --- | --- | --- |
 | `0` | **Healthy / No Regressions** | `PqcReadyAndFragmentResilient`, `QuicPqcReady`, `diff` with 0 regressions |
-| `2` | **PQC Unsupported, Blocked, or Regression** | `MiddleboxFragmentationSuspected`, `LargeClientHelloBlocked`, `ClassicOnlyNoPqcSupport`, `QuicHybridBlockedOrDropped`, `QuicClassicOnlyNoPqcSupport`, `diff` regressions > 0 |
+| `2` | **PQC Unsupported, Blocked, or Regression** | `MiddleboxFragmentationSuspected`, `LargeClientHelloBlocked`, `ClassicOnlyNoPqcSupport`, `ResumptionBlocked`, `ResumedDowngradedToClassic`, `QuicHybridBlockedOrDropped`, `QuicClassicOnlyNoPqcSupport`, `diff` regressions > 0 |
 | `1` | **Unreachable / Inconclusive / Runtime Error** | `EndpointUnreachableOrTlsError`, `QuicUnreachableOrError`, `Inconclusive`, DNS/CLI/config/parse error |
 
 ## Architecture & Methodology

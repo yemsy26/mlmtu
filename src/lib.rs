@@ -37,6 +37,11 @@ pub mod tls;
 #[cfg(test)]
 mod test_support;
 
+/// Explicit JSON contract schema version emitted in `mlmtu` reports since
+/// `v0.5.0`. Legacy `v0.2.0`–`v0.4.0` snapshots omit this field and
+/// deserialize with `schema_version == 0`.
+pub const REPORT_SCHEMA_VERSION: u32 = 1;
+
 /// Root error type for every fallible operation exposed by the `mlmtu` library.
 #[derive(Debug, thiserror::Error)]
 pub enum MlmtuError {
@@ -87,6 +92,10 @@ pub enum MlmtuError {
     /// address literal.
     #[error("invalid TLS server name: {0:?}")]
     InvalidServerName(String),
+
+    /// Failed to read or parse PEM certificates supplied via `--ca-cert`.
+    #[error("failed to load CA certificate PEM: {0}")]
+    CaCertLoad(String),
 
     /// `rustls` rejected the TLS client configuration (e.g. the selected
     /// key exchange groups are incompatible with TLS 1.3, RFC 8446).

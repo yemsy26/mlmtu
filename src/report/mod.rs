@@ -35,14 +35,15 @@ use std::time::Duration;
 
 use comfy_table::presets::UTF8_FULL_CONDENSED;
 use comfy_table::{ContentArrangement, Table};
+use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 
 use crate::quic::{QuicMatrixReport, QuicVerdict};
 use crate::tls::{
-    execute_tls_probe, FailureKind, HandshakeTelemetry, HybridGroup, KeyExchangeProfile,
-    ProbeConfig, MAX_TLS_RECORD_SIZE, MIN_TLS_RECORD_SIZE,
+    execute_resumption_probe, execute_tls_probe, FailureKind, HandshakeTelemetry, HybridGroup,
+    KeyExchangeProfile, ProbeConfig, ResumptionTelemetry, MAX_TLS_RECORD_SIZE, MIN_TLS_RECORD_SIZE,
 };
-use crate::MlmtuError;
+use crate::{MlmtuError, REPORT_SCHEMA_VERSION};
 
 /// Canonical descending TCP write caps probed during `--sweep`.
 const CANONICAL_SWEEP_CHUNKS: [usize; 7] = [1400, 1200, 1024, 768, 512, 256, 128];
@@ -246,6 +247,15 @@ pub struct ProbeMatrixConfig {
     /// Skips certificate chain validation (see
     /// [`crate::tls::NoCertVerification`]).
     pub allow_invalid_certs: bool,
+    /// Additional X.509 root CA certificates appended to `webpki-roots`
+    /// when `allow_invalid_certs` is `false` (`--ca-cert`).
+    pub extra_root_certs: Vec<CertificateDer<'static>>,
+    /// Optional ALPN protocol list (RFC 7301, `--alpn`) offered in TCP
+    /// probes.
+    pub alpn_protocols: Vec<Vec<u8>>,
+    /// When `true`, also runs a two-connection TLS 1.3 PSK + hybrid PQC
+    /// session resumption audit (`--test-resumption`).
+    pub test_resumption: bool,
     /// Number of complete matrix repetitions to run for verdict consensus
     /// (`>= 1`). When `> 1`, any disagreement across repetitions yields
     /// [`DiagnosticVerdict::Inconclusive`].
@@ -258,6 +268,10 @@ pub struct ProbeMatrixConfig {
 /// Results of the four-handshake diagnostic matrix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeMatrixReport {
+    /// Explicit JSON schema version (`1` since `v0.5.0`; `0` on legacy
+    /// snapshots that omit the field).
+    #[serde(default)]
+    pub schema_version: u32,
     /// `mlmtu` crate version that produced the report.
     pub tool_version: String,
     /// TLS `server_name` used for all probes.
@@ -312,6 +326,10 @@ pub struct ProbeMatrixReport {
     /// was enabled and the unsegmented hybrid handshake succeeded).
     #[serde(default)]
     pub sweep: Option<SweepReport>,
+    /// Optional TLS 1.3 PSK + hybrid PQC resumption audit results
+    /// (`--test-resumption`).
+    #[serde(default)]
+    pub resumption: Option<ResumptionTelemetry>,
 }
 
 fn default_one() -> usize {
@@ -325,6 +343,10 @@ fn default_true() -> bool {
 /// Combined TCP + QUIC report produced by `--proto both`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DualProtoReport {
+    /// Explicit JSON schema version (`1` since `v0.5.0`; `0` on legacy
+    /// snapshots that omit the field).
+    #[serde(default)]
+    pub schema_version: u32,
     /// `mlmtu` crate version.
     pub tool_version: String,
     /// Target hostname (SNI).
@@ -342,7 +364,7 @@ impl DualProtoReport {
     /// inconclusive, else `2` if either reports PQC degradation/blocking,
     /// else `0`.
     pub fn exit_code(&self) -> u8 {
-        let a = self.tcp.verdict.exit_code();
+        let a = self.tcp.exit_code();
         let b = self.quic.verdict.exit_code();
         if a == 1 || b == 1 {
             1
@@ -405,6 +427,8 @@ pub async fn run_probe_matrix(config: ProbeMatrixConfig) -> Result<ProbeMatrixRe
             inter_chunk_delay,
             timeout: config.timeout,
             allow_invalid_certs: config.allow_invalid_certs,
+            extra_root_certs: config.extra_root_certs.clone(),
+            alpn_protocols: config.alpn_protocols.clone(),
         };
 
     let mut reports = Vec::with_capacity(config.repeat);
@@ -458,6 +482,11 @@ pub async fn run_probe_matrix(config: ProbeMatrixConfig) -> Result<ProbeMatrixRe
             )
             .await?,
         );
+    }
+
+    if config.test_resumption {
+        let res_probe = make_probe(config.group.browser_like_profile(), None, None, None);
+        report.resumption = Some(execute_resumption_probe(res_probe, config.group).await?);
     }
 
     Ok(report)
@@ -689,6 +718,7 @@ impl ProbeMatrixReport {
         };
 
         Self {
+            schema_version: REPORT_SCHEMA_VERSION,
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             target_host,
             target_addr,
@@ -707,6 +737,24 @@ impl ProbeMatrixReport {
             verdict,
             verdict_summary,
             sweep: None,
+            resumption: None,
+        }
+    }
+
+    /// Process exit code for the report, escalating a healthy (`0`) verdict
+    /// to `2` when `--test-resumption` observed blocked or downgraded PSK
+    /// resumption.
+    pub fn exit_code(&self) -> u8 {
+        let base = self.verdict.exit_code();
+        if base == 0
+            && self
+                .resumption
+                .as_ref()
+                .is_some_and(|r| r.verdict.is_degraded())
+        {
+            2
+        } else {
+            base
         }
     }
 
@@ -849,11 +897,28 @@ impl ProbeMatrixReport {
         ]
         .into_iter()
         .any(|p| p.hello_retry_request);
-        let extra_meta = match (cert_line, any_hrr) {
-            (Some(c), true) => format!("{c} | HelloRetryRequest observed\n"),
-            (Some(c), false) => format!("{c}\n"),
-            (None, true) => "HelloRetryRequest observed\n".to_string(),
-            (None, false) => String::new(),
+        let alpn_note = [
+            &self.hybrid_pqc_full,
+            &self.baseline_classic,
+            &self.browser_like_fallback,
+        ]
+        .into_iter()
+        .find_map(|p| p.negotiated_alpn.as_ref())
+        .map(|a| format!("ALPN: {a}"));
+        let mut meta_parts = Vec::new();
+        if let Some(c) = cert_line {
+            meta_parts.push(c);
+        }
+        if let Some(a) = alpn_note {
+            meta_parts.push(a);
+        }
+        if any_hrr {
+            meta_parts.push("HelloRetryRequest observed".to_string());
+        }
+        let extra_meta = if meta_parts.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", meta_parts.join(" | "))
         };
 
         let mut out = format!(
@@ -910,6 +975,26 @@ impl ProbeMatrixReport {
             ));
         }
 
+        if let Some(res) = &self.resumption {
+            let init_ch = res
+                .initial
+                .client_hello_bytes
+                .map_or_else(|| "-".into(), |b| format!("{b} B"));
+            let res_ch = res
+                .resumed_client_hello_bytes
+                .map_or_else(|| "-".into(), |b| format!("{b} B"));
+            out.push_str(&format!(
+                "\nTLS 1.3 PSK resumption: {} | ticket={} | CH {} -> {} | kind={} | group={}\n{}\n",
+                res.verdict,
+                if res.ticket_received { "yes" } else { "no" },
+                init_ch,
+                res_ch,
+                res.handshake_kind.as_deref().unwrap_or("-"),
+                res.negotiated_kx_group.as_deref().unwrap_or("-"),
+                res.summary
+            ));
+        }
+
         out
     }
 }
@@ -942,6 +1027,8 @@ mod tests {
             negotiated_kx_group: group,
             negotiated_cipher_suite: None,
             protocol_version: None,
+            negotiated_alpn: None,
+            handshake_kind: Some("Full".into()),
             handshake_duration_us: 1500,
             bytes_sent: 1500,
             client_hello_bytes: Some(1427),
@@ -1187,6 +1274,9 @@ mod tests {
             inter_chunk_delay: delay,
             timeout: Duration::from_secs(5),
             allow_invalid_certs: true,
+            extra_root_certs: Vec::new(),
+            alpn_protocols: Vec::new(),
+            test_resumption: false,
             repeat: 1,
             sweep: false,
         }

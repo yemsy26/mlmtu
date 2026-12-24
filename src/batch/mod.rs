@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use comfy_table::presets::UTF8_FULL_CONDENSED;
 use comfy_table::{ContentArrangement, Table};
+use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -20,7 +21,7 @@ use crate::net::{resolve_target, IpFamily};
 use crate::quic::{run_quic_matrix, QuicMatrixConfig, QuicMatrixReport, MIN_QUIC_INITIAL_MTU};
 use crate::report::{run_probe_matrix, ProbeMatrixConfig, ProbeMatrixReport};
 use crate::tls::{HybridGroup, MAX_TLS_RECORD_SIZE, MIN_TLS_RECORD_SIZE};
-use crate::MlmtuError;
+use crate::{MlmtuError, REPORT_SCHEMA_VERSION};
 
 /// Transport protocol mode selected for auditing (`--proto`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -141,10 +142,19 @@ pub struct BatchConfig {
     pub timeout: Duration,
     /// Skip X.509 validation (lab only).
     pub allow_invalid_certs: bool,
+    /// Additional X.509 trust anchors appended to `webpki-roots` when
+    /// `allow_invalid_certs` is `false` (`--ca-cert`).
+    pub extra_root_certs: Vec<CertificateDer<'static>>,
+    /// Optional ALPN protocol list offered on TCP probes (`--alpn`).
+    pub alpn_protocols: Vec<Vec<u8>>,
+    /// Run TLS 1.3 PSK + hybrid PQC resumption audit on TCP (`--test-resumption`).
+    pub test_resumption: bool,
     /// TCP matrix repetitions (`>= 1`).
     pub repeat: usize,
     /// Enable TCP chunk-size threshold sweep.
     pub sweep: bool,
+    /// Enable QUIC initial MTU ceiling sweep (`--quic-sweep`).
+    pub quic_sweep: bool,
     /// Maximum concurrent target audits (`>= 1`).
     pub concurrency: usize,
 }
@@ -172,7 +182,7 @@ impl BatchEntry {
         if self.error.is_some() {
             return 1;
         }
-        let tcp_code = self.tcp.as_ref().map_or(0, |r| r.verdict.exit_code());
+        let tcp_code = self.tcp.as_ref().map_or(0, ProbeMatrixReport::exit_code);
         let quic_code = self.quic.as_ref().map_or(0, |r| r.verdict.exit_code());
         if tcp_code == 1 || quic_code == 1 {
             1
@@ -187,6 +197,10 @@ impl BatchEntry {
 /// Aggregated results of a concurrent batch audit (`--file`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchReport {
+    /// Explicit JSON schema version (`1` since `v0.5.0`; `0` on legacy
+    /// snapshots that omit the field).
+    #[serde(default)]
+    pub schema_version: u32,
     /// `mlmtu` crate version.
     pub tool_version: String,
     /// Protocol mode executed.
@@ -380,6 +394,7 @@ pub async fn run_batch_audit(config: BatchConfig) -> Result<BatchReport, MlmtuEr
     let entries: Vec<BatchEntry> = indexed.into_iter().map(|(_, e)| e).collect();
 
     Ok(BatchReport {
+        schema_version: REPORT_SCHEMA_VERSION,
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         proto: shared_cfg.proto,
         hybrid_group: shared_cfg.group,
@@ -451,6 +466,7 @@ pub async fn run_multi_ip_audit(
     let entries: Vec<BatchEntry> = indexed.into_iter().map(|(_, e)| e).collect();
 
     Ok(BatchReport {
+        schema_version: REPORT_SCHEMA_VERSION,
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         proto: shared_cfg.proto,
         hybrid_group: shared_cfg.group,
@@ -498,6 +514,9 @@ async fn audit_resolved_addr(
             inter_chunk_delay: cfg.inter_chunk_delay,
             timeout: cfg.timeout,
             allow_invalid_certs: cfg.allow_invalid_certs,
+            extra_root_certs: cfg.extra_root_certs.clone(),
+            alpn_protocols: cfg.alpn_protocols.clone(),
+            test_resumption: cfg.test_resumption,
             repeat: cfg.repeat,
             sweep: cfg.sweep,
         };
@@ -515,6 +534,8 @@ async fn audit_resolved_addr(
             initial_mtu: cfg.quic_initial_mtu,
             timeout: cfg.timeout,
             allow_invalid_certs: cfg.allow_invalid_certs,
+            extra_root_certs: cfg.extra_root_certs.clone(),
+            sweep: cfg.quic_sweep,
         };
         match run_quic_matrix(quic_cfg).await {
             Ok(report) => quic = Some(report),
@@ -608,8 +629,12 @@ mod tests {
             inter_chunk_delay: None,
             timeout: Duration::from_secs(5),
             allow_invalid_certs: true,
+            extra_root_certs: Vec::new(),
+            alpn_protocols: Vec::new(),
+            test_resumption: false,
             repeat: 1,
             sweep: false,
+            quic_sweep: false,
             concurrency: 2,
         })
         .await?;
@@ -645,8 +670,12 @@ mod tests {
             inter_chunk_delay: None,
             timeout: Duration::from_secs(1),
             allow_invalid_certs: true,
+            extra_root_certs: Vec::new(),
+            alpn_protocols: Vec::new(),
+            test_resumption: false,
             repeat: 1,
             sweep: false,
+            quic_sweep: false,
             concurrency: 0,
         })
         .await;
@@ -712,8 +741,12 @@ mod tests {
                 inter_chunk_delay: None,
                 timeout: Duration::from_secs(5),
                 allow_invalid_certs: true,
+                extra_root_certs: Vec::new(),
+                alpn_protocols: Vec::new(),
+                test_resumption: false,
                 repeat: 1,
                 sweep: false,
+                quic_sweep: false,
                 concurrency: 2,
             },
         )

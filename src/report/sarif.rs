@@ -65,6 +65,13 @@ fn rules_catalog() -> Value {
             "shortDescription": { "text": "Regression detected in PQC readiness or segmentation threshold" },
             "defaultConfiguration": { "level": "error" },
             "helpUri": REPO_URI
+        },
+        {
+            "id": "MLMTU008",
+            "name": "ResumptionPqcDegradation",
+            "shortDescription": { "text": "TLS 1.3 PSK + hybrid PQC session resumption blocked or downgraded" },
+            "defaultConfiguration": { "level": "error" },
+            "helpUri": REPO_URI
         }
     ])
 }
@@ -119,6 +126,15 @@ fn push_tcp_results(report: &ProbeMatrixReport, out: &mut Vec<Value>) {
             report.target_host, report.target_addr, report.verdict, report.verdict_summary
         );
         out.push(make_result(rule_id, level, &report.target_host, &msg));
+    }
+    if let Some(res) = &report.resumption {
+        if res.verdict.is_degraded() {
+            let msg = format!(
+                "[TCP-Resumption {} ({})] {}: {}",
+                report.target_host, report.target_addr, res.verdict, res.summary
+            );
+            out.push(make_result("MLMTU008", "error", &report.target_host, &msg));
+        }
     }
 }
 
@@ -216,6 +232,8 @@ mod tests {
             negotiated_kx_group: Some(profile.iana_name().to_string()),
             negotiated_cipher_suite: None,
             protocol_version: None,
+            negotiated_alpn: None,
+            handshake_kind: Some("Full".into()),
             handshake_duration_us: 1000,
             bytes_sent: 1500,
             client_hello_bytes: Some(1420),

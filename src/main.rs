@@ -36,7 +36,10 @@ use mlmtu::report::sarif::{
     sarif_from_batch, sarif_from_diff, sarif_from_dual, sarif_from_quic, sarif_from_tcp,
 };
 use mlmtu::report::{run_probe_matrix, DualProtoReport, ProbeMatrixConfig};
-use mlmtu::tls::{HybridGroup, MAX_TLS_RECORD_SIZE, MIN_TLS_RECORD_SIZE};
+use mlmtu::tls::{
+    load_ca_certs_from_pem, parse_alpn_list, HybridGroup, MAX_TLS_RECORD_SIZE, MIN_TLS_RECORD_SIZE,
+};
+use mlmtu::REPORT_SCHEMA_VERSION;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ProtoArg {
@@ -192,6 +195,26 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     sweep: bool,
 
+    /// Sweep ascending QUIC initial MTUs (1228..=1500 B + binary search) to
+    /// locate the functional UDP MTU ceiling when hybrid QUIC succeeds.
+    #[arg(long = "quic-sweep", default_value_t = false)]
+    quic_sweep: bool,
+
+    /// Run a two-connection TLS 1.3 PSK + hybrid PQC resumption audit
+    /// (obtains `NewSessionTicket` on connection 1 and measures the resumed
+    /// `ClientHello` and `HandshakeKind` on connection 2).
+    #[arg(long = "test-resumption", default_value_t = false)]
+    test_resumption: bool,
+
+    /// Comma-separated ALPN protocol list for TCP probes (e.g. `h2,http/1.1`).
+    #[arg(long, value_name = "PROTO1,PROTO2")]
+    alpn: Option<String>,
+
+    /// Path to a PEM file with additional corporate/private root CA
+    /// certificates appended to `webpki-roots` (avoids `--insecure`).
+    #[arg(long = "ca-cert", value_name = "PATH", conflicts_with = "insecure")]
+    ca_cert: Option<PathBuf>,
+
     /// Maximum concurrent target audits when using `--file` (>= 1).
     #[arg(long, value_name = "N", default_value_t = 4)]
     concurrency: usize,
@@ -302,6 +325,21 @@ async fn run(args: Cli) -> anyhow::Result<u8> {
         return Err(mlmtu::MlmtuError::InvalidQuicMtu(args.quic_initial_mtu).into());
     }
 
+    let extra_root_certs = match &args.ca_cert {
+        Some(path) => load_ca_certs_from_pem(path)?,
+        None => Vec::new(),
+    };
+    let alpn_protocols = match &args.alpn {
+        Some(raw) => {
+            let parsed = parse_alpn_list(raw);
+            if parsed.is_empty() {
+                bail!("--alpn must contain at least one non-empty protocol identifier");
+            }
+            parsed
+        }
+        None => Vec::new(),
+    };
+
     if let Some(file_path) = args.file {
         if args.concurrency == 0 {
             return Err(mlmtu::MlmtuError::InvalidConcurrency.into());
@@ -324,8 +362,12 @@ async fn run(args: Cli) -> anyhow::Result<u8> {
             inter_chunk_delay: args.delay_ms.map(Duration::from_millis),
             timeout,
             allow_invalid_certs: args.insecure,
+            extra_root_certs,
+            alpn_protocols,
+            test_resumption: args.test_resumption,
             repeat: args.repeat,
             sweep: args.sweep,
+            quic_sweep: args.quic_sweep,
             concurrency: args.concurrency,
         })
         .await
@@ -362,8 +404,12 @@ async fn run(args: Cli) -> anyhow::Result<u8> {
                 inter_chunk_delay: args.delay_ms.map(Duration::from_millis),
                 timeout,
                 allow_invalid_certs: args.insecure,
+                extra_root_certs,
+                alpn_protocols,
+                test_resumption: args.test_resumption,
                 repeat: args.repeat,
                 sweep: args.sweep,
+                quic_sweep: args.quic_sweep,
                 concurrency: args.concurrency,
             },
         )
@@ -401,6 +447,9 @@ async fn run(args: Cli) -> anyhow::Result<u8> {
                 inter_chunk_delay: args.delay_ms.map(Duration::from_millis),
                 timeout,
                 allow_invalid_certs: args.insecure,
+                extra_root_certs,
+                alpn_protocols,
+                test_resumption: args.test_resumption,
                 repeat: args.repeat,
                 sweep: args.sweep,
             })
@@ -412,7 +461,7 @@ async fn run(args: Cli) -> anyhow::Result<u8> {
                 OutputFormat::Json => print_json(&report)?,
                 OutputFormat::Sarif => print_json(&sarif_from_tcp(&report))?,
             }
-            Ok(report.verdict.exit_code())
+            Ok(report.exit_code())
         }
         ProtoMode::Quic => {
             let report = run_quic_matrix(QuicMatrixConfig {
@@ -422,6 +471,8 @@ async fn run(args: Cli) -> anyhow::Result<u8> {
                 initial_mtu: args.quic_initial_mtu,
                 timeout,
                 allow_invalid_certs: args.insecure,
+                extra_root_certs,
+                sweep: args.quic_sweep,
             })
             .await
             .context("failed to execute QUIC diagnostic matrix")?;
@@ -443,6 +494,9 @@ async fn run(args: Cli) -> anyhow::Result<u8> {
                 inter_chunk_delay: args.delay_ms.map(Duration::from_millis),
                 timeout,
                 allow_invalid_certs: args.insecure,
+                extra_root_certs: extra_root_certs.clone(),
+                alpn_protocols,
+                test_resumption: args.test_resumption,
                 repeat: args.repeat,
                 sweep: args.sweep,
             })
@@ -456,11 +510,14 @@ async fn run(args: Cli) -> anyhow::Result<u8> {
                 initial_mtu: args.quic_initial_mtu,
                 timeout,
                 allow_invalid_certs: args.insecure,
+                extra_root_certs,
+                sweep: args.quic_sweep,
             })
             .await
             .context("failed to execute QUIC diagnostic matrix")?;
 
             let report = DualProtoReport {
+                schema_version: REPORT_SCHEMA_VERSION,
                 tool_version: env!("CARGO_PKG_VERSION").to_string(),
                 target_host: target,
                 target_addr: resolved.to_string(),
@@ -587,6 +644,32 @@ mod tests {
             "--all-ips",
             "--connect-to",
             "127.0.0.1"
+        ])
+        .is_err());
+
+        let v05_cli = Cli::parse_from([
+            "mlmtu",
+            "--target",
+            "internal.corp",
+            "--ca-cert",
+            "corp-ca.pem",
+            "--alpn",
+            "h2,http/1.1",
+            "--test-resumption",
+            "--quic-sweep",
+        ]);
+        assert_eq!(v05_cli.ca_cert, Some(PathBuf::from("corp-ca.pem")));
+        assert_eq!(v05_cli.alpn.as_deref(), Some("h2,http/1.1"));
+        assert!(v05_cli.test_resumption);
+        assert!(v05_cli.quic_sweep);
+
+        assert!(Cli::try_parse_from([
+            "mlmtu",
+            "--target",
+            "internal.corp",
+            "--ca-cert",
+            "corp-ca.pem",
+            "--insecure"
         ])
         .is_err());
     }

@@ -26,11 +26,11 @@ mlmtu --target <HOST> --port 443 --mtu-chunk 512 --json
 ## Probe Parameters
 
 - **Target host / service (redact if private):**
-- **`--proto` / `--group` / `-4` or `-6` / `--all-ips` / `--connect-to`:**
-- **`--mtu-chunk` / `--tls-record-size` / `--quic-initial-mtu`:**
-- **`--delay-ms` / `--timeout-ms`:**
+- **`--proto` / `--group` / `-4` or `-6` / `--all-ips` / `--connect-to` / `--alpn`:**
+- **`--mtu-chunk` / `--tls-record-size` / `--quic-initial-mtu` / `--quic-sweep`:**
+- **`--delay-ms` / `--timeout-ms` / `--test-resumption`:**
 - **`--repeat` / `--sweep`:**
-- **`--insecure` used?** Yes / No
+- **`--ca-cert` or `--insecure` used?** Yes / No
 
 ## JSON Output (`--json`)
 

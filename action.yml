@@ -47,6 +47,22 @@ inputs:
     description: "Initial QUIC IP-layer MTU in bytes (>= 1228)."
     required: false
     default: "1228"
+  quic-sweep:
+    description: "Enable ascending + binary-search QUIC initial MTU sweep 1228..=1500 B (true/false)."
+    required: false
+    default: "false"
+  alpn:
+    description: "Optional comma-separated ALPN protocol list for TCP probes (e.g. h2,http/1.1)."
+    required: false
+    default: ""
+  ca-cert:
+    description: "Optional PEM file with corporate/private root CA certificates (conflicts with insecure)."
+    required: false
+    default: ""
+  test-resumption:
+    description: "Run two-connection TLS 1.3 PSK + hybrid PQC session resumption audit (true/false)."
+    required: false
+    default: "false"
   delay-ms:
     description: "Optional inter-chunk pause in milliseconds for segmented TCP probes."
     required: false
@@ -80,9 +96,9 @@ inputs:
     required: false
     default: "false"
   version:
-    description: "Release tag to download (e.g. v0.4.0) or `source` to build from action checkout."
+    description: "Release tag to download (e.g. v0.5.0) or `source` to build from action checkout."
     required: false
-    default: "v0.4.0"
+    default: "v0.5.0"
 
 outputs:
   exit-code:
@@ -176,6 +192,10 @@ runs:
         IN_ALL_IPS: ${{ inputs.all-ips }}
         IN_CONNECT_TO: ${{ inputs.connect-to }}
         IN_QUIC_MTU: ${{ inputs.quic-initial-mtu }}
+        IN_QUIC_SWEEP: ${{ inputs.quic-sweep }}
+        IN_ALPN: ${{ inputs.alpn }}
+        IN_CA_CERT: ${{ inputs.ca-cert }}
+        IN_TEST_RESUMPTION: ${{ inputs.test-resumption }}
         IN_DELAY_MS: ${{ inputs.delay-ms }}
         IN_TIMEOUT_MS: ${{ inputs.timeout-ms }}
         IN_REPEAT: ${{ inputs.repeat }}
@@ -204,6 +224,10 @@ runs:
         if [ -n "${IN_CONNECT_TO}" ]; then ARGS+=(--connect-to "${IN_CONNECT_TO}"); fi
         if [ -n "${IN_DELAY_MS}" ]; then ARGS+=(--delay-ms "${IN_DELAY_MS}"); fi
         if [ "${IN_SWEEP}" = "true" ]; then ARGS+=(--sweep); fi
+        if [ "${IN_QUIC_SWEEP}" = "true" ]; then ARGS+=(--quic-sweep); fi
+        if [ -n "${IN_ALPN}" ]; then ARGS+=(--alpn "${IN_ALPN}"); fi
+        if [ -n "${IN_CA_CERT}" ]; then ARGS+=(--ca-cert "${IN_CA_CERT}"); fi
+        if [ "${IN_TEST_RESUMPTION}" = "true" ]; then ARGS+=(--test-resumption); fi
         if [ "${IN_INSECURE}" = "true" ]; then ARGS+=(--insecure); fi
 
         set +e

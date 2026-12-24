@@ -20,15 +20,24 @@
 
 use std::fmt;
 use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{
+    ClientSessionMemoryCache, ClientSessionStore, Resumption, Tls12ClientSessionValue,
+    Tls13ClientSessionValue,
+};
 use rustls::crypto::{aws_lc_rs, CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::{ClientConfig, DigitallySignedStruct, NamedGroup, RootCertStore, SignatureScheme};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio_rustls::TlsConnector;
 
 use crate::net::{FragmentedStream, StreamMetrics};
@@ -337,6 +346,43 @@ pub const MIN_TLS_RECORD_SIZE: usize = 32;
 /// payload + 5 B TLS record header, RFC 8446 §5.1).
 pub const MAX_TLS_RECORD_SIZE: usize = 16_389;
 
+/// Loads one or more PEM-encoded X.509 CA certificates from `path` for
+/// appending to the client's [`RootCertStore`] (`--ca-cert`).
+///
+/// Uses `rustls_pki_types::pem::PemObject` directly without introducing any
+/// custom cryptographic parsing.
+///
+/// # Errors
+///
+/// Returns [`MlmtuError::CaCertLoad`] if `path` cannot be opened, contains
+/// malformed PEM, or yields zero X.509 `CERTIFICATE` blocks.
+pub fn load_ca_certs_from_pem(path: &Path) -> Result<Vec<CertificateDer<'static>>, MlmtuError> {
+    let iter = CertificateDer::pem_file_iter(path)
+        .map_err(|e| MlmtuError::CaCertLoad(format!("{}: {e}", path.display())))?;
+    let mut certs = Vec::new();
+    for item in iter {
+        let cert = item.map_err(|e| MlmtuError::CaCertLoad(format!("{}: {e}", path.display())))?;
+        certs.push(cert);
+    }
+    if certs.is_empty() {
+        return Err(MlmtuError::CaCertLoad(format!(
+            "{}: no PEM CERTIFICATE blocks found",
+            path.display()
+        )));
+    }
+    Ok(certs)
+}
+
+/// Parses a comma-separated ALPN protocol list (e.g. `"h2,http/1.1"`) into
+/// wire-format protocol identifier byte vectors (RFC 7301).
+pub fn parse_alpn_list(raw: &str) -> Vec<Vec<u8>> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.as_bytes().to_vec())
+        .collect()
+}
+
 /// Parameters of a single TLS 1.3 handshake probe.
 #[derive(Debug, Clone)]
 pub struct ProbeConfig {
@@ -367,6 +413,13 @@ pub struct ProbeConfig {
     /// verifying the `CertificateVerify` signature (Section 4.4.3).
     /// Intended only for lab endpoints and self-signed test servers.
     pub allow_invalid_certs: bool,
+    /// Additional X.509 trust anchors (e.g. corporate root CAs loaded via
+    /// [`load_ca_certs_from_pem`]) appended to `webpki-roots` when
+    /// `allow_invalid_certs` is `false`.
+    pub extra_root_certs: Vec<CertificateDer<'static>>,
+    /// Optional ALPN protocol identifiers (RFC 7301, e.g. `b"h2"`,
+    /// `b"http/1.1"`) offered in the TLS `ClientHello`.
+    pub alpn_protocols: Vec<Vec<u8>>,
 }
 
 /// Outcome and wire-level measurements of a single TLS 1.3 handshake probe.
@@ -384,6 +437,14 @@ pub struct HandshakeTelemetry {
     pub negotiated_cipher_suite: Option<String>,
     /// Negotiated protocol version (RFC 8446, Section 4.2.1).
     pub protocol_version: Option<String>,
+    /// Negotiated ALPN protocol identifier (RFC 7301, e.g. `"h2"` or
+    /// `"http/1.1"`), if offered and selected by the peer.
+    #[serde(default)]
+    pub negotiated_alpn: Option<String>,
+    /// Handshake type reported by `rustls` (`"Full"`,
+    /// `"FullWithHelloRetryRequest"`, or `"Resumed"`).
+    #[serde(default)]
+    pub handshake_kind: Option<String>,
     /// Wall-clock duration of the TLS handshake only (excluding TCP
     /// connect), in microseconds. `0` if the handshake was never started.
     pub handshake_duration_us: u128,
@@ -460,6 +521,8 @@ impl HandshakeTelemetry {
             negotiated_kx_group: None,
             negotiated_cipher_suite: None,
             protocol_version: None,
+            negotiated_alpn: None,
+            handshake_kind: None,
             handshake_duration_us,
             bytes_sent: metrics.bytes_written,
             client_hello_bytes: metrics.client_hello_record_bytes,
@@ -558,7 +621,8 @@ impl ServerCertVerifier for NoCertVerification {
 pub(crate) fn build_tls_client_config(
     profile: KeyExchangeProfile,
     allow_invalid_certs: bool,
-    alpn_protocols: &[&[u8]],
+    extra_root_certs: &[CertificateDer<'static>],
+    alpn_protocols: &[Vec<u8>],
     max_tls_record_size: Option<usize>,
 ) -> Result<ClientConfig, MlmtuError> {
     if let Some(sz) = max_tls_record_size {
@@ -578,10 +642,15 @@ pub(crate) fn build_tls_client_config(
     } else {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for cert in extra_root_certs {
+            roots
+                .add(cert.clone())
+                .map_err(|e| MlmtuError::CaCertLoad(format!("invalid X.509 CA cert: {e}")))?;
+        }
         builder.with_root_certificates(roots).with_no_client_auth()
     };
     if !alpn_protocols.is_empty() {
-        client_config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
+        client_config.alpn_protocols = alpn_protocols.to_vec();
     }
     client_config.max_fragment_size = max_tls_record_size;
     Ok(client_config)
@@ -592,9 +661,58 @@ fn build_client_config(config: &ProbeConfig) -> Result<ClientConfig, MlmtuError>
     build_tls_client_config(
         config.profile,
         config.allow_invalid_certs,
-        &[],
+        &config.extra_root_certs,
+        &config.alpn_protocols,
         config.max_tls_record_size,
     )
+}
+
+/// Extracts a completed [`HandshakeTelemetry`] record from an established
+/// `tokio-rustls` client stream and its wire [`StreamMetrics`].
+fn telemetry_from_stream(
+    profile: KeyExchangeProfile,
+    conn: &rustls::ClientConnection,
+    wire: StreamMetrics,
+    handshake_duration_us: u128,
+) -> HandshakeTelemetry {
+    let (server_cert_chain_len, server_cert_chain_bytes) = match conn.peer_certificates() {
+        Some(certs) if !certs.is_empty() => {
+            let total = certs.iter().fold(0_u64, |acc, c| {
+                acc.saturating_add(u64::try_from(c.as_ref().len()).unwrap_or(u64::MAX))
+            });
+            (Some(certs.len()), Some(total))
+        }
+        _ => (None, None),
+    };
+    HandshakeTelemetry {
+        profile_requested: profile,
+        succeeded: true,
+        negotiated_kx_group: conn
+            .negotiated_key_exchange_group()
+            .map(|g| format!("{:?}", g.name())),
+        negotiated_cipher_suite: conn
+            .negotiated_cipher_suite()
+            .map(|s| format!("{:?}", s.suite())),
+        protocol_version: conn.protocol_version().map(|v| format!("{v:?}")),
+        negotiated_alpn: conn
+            .alpn_protocol()
+            .map(|b| String::from_utf8_lossy(b).into_owned()),
+        handshake_kind: conn.handshake_kind().map(|k| format!("{k:?}")),
+        handshake_duration_us,
+        bytes_sent: wire.bytes_written,
+        client_hello_bytes: wire.client_hello_record_bytes,
+        client_hello_records: wire.client_hello_records,
+        bytes_received: wire.bytes_read,
+        server_hello_bytes: wire.server_hello_record_bytes,
+        hello_retry_request: wire.hello_retry_request,
+        server_cert_chain_len,
+        server_cert_chain_bytes,
+        write_syscalls: wire.write_syscalls,
+        read_syscalls: wire.read_syscalls,
+        time_to_first_server_byte_us: wire.time_to_first_server_byte_us,
+        failure_reason: None,
+        failure_kind: None,
+    }
 }
 
 /// Executes one TLS 1.3 handshake probe and returns its telemetry.
@@ -672,40 +790,7 @@ pub async fn execute_tls_probe(config: ProbeConfig) -> Result<HandshakeTelemetry
     let telemetry = match outcome {
         Ok(Ok(tls_stream)) => {
             let (_, conn) = tls_stream.get_ref();
-            let (server_cert_chain_len, server_cert_chain_bytes) = match conn.peer_certificates() {
-                Some(certs) if !certs.is_empty() => {
-                    let total = certs.iter().fold(0_u64, |acc, c| {
-                        acc.saturating_add(u64::try_from(c.as_ref().len()).unwrap_or(u64::MAX))
-                    });
-                    (Some(certs.len()), Some(total))
-                }
-                _ => (None, None),
-            };
-            HandshakeTelemetry {
-                profile_requested: profile,
-                succeeded: true,
-                negotiated_kx_group: conn
-                    .negotiated_key_exchange_group()
-                    .map(|g| format!("{:?}", g.name())),
-                negotiated_cipher_suite: conn
-                    .negotiated_cipher_suite()
-                    .map(|s| format!("{:?}", s.suite())),
-                protocol_version: conn.protocol_version().map(|v| format!("{v:?}")),
-                handshake_duration_us,
-                bytes_sent: wire.bytes_written,
-                client_hello_bytes: wire.client_hello_record_bytes,
-                client_hello_records: wire.client_hello_records,
-                bytes_received: wire.bytes_read,
-                server_hello_bytes: wire.server_hello_record_bytes,
-                hello_retry_request: wire.hello_retry_request,
-                server_cert_chain_len,
-                server_cert_chain_bytes,
-                write_syscalls: wire.write_syscalls,
-                read_syscalls: wire.read_syscalls,
-                time_to_first_server_byte_us: wire.time_to_first_server_byte_us,
-                failure_reason: None,
-                failure_kind: None,
-            }
+            telemetry_from_stream(profile, conn, wire, handshake_duration_us)
         }
         Ok(Err(e)) => HandshakeTelemetry::failure(
             profile,
@@ -726,6 +811,461 @@ pub async fn execute_tls_probe(config: ProbeConfig) -> Result<HandshakeTelemetry
         ),
     };
     Ok(telemetry)
+}
+
+/// Deterministic outcome of a TLS 1.3 PSK + PQC session resumption audit
+/// (`--test-resumption`, RFC 8446 Sections 4.2.9, 4.2.11, and 4.6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResumptionVerdict {
+    /// Connection 2 resumed via PSK (`HandshakeKind::Resumed`) while still
+    /// negotiating the expected hybrid post-quantum group (`psk_dhe_ke`).
+    PqcResumed,
+    /// Connection 2 resumed via PSK (`HandshakeKind::Resumed`), but
+    /// downgraded away from the hybrid post-quantum group (e.g. to classical
+    /// ECDHE or pure `psk_ke`).
+    ResumedDowngradedToClassic,
+    /// Connection 1 succeeded, but no TLS 1.3 `NewSessionTicket` arrived or
+    /// Connection 2 fell back to a `Full` handshake rather than resuming.
+    NoTicketOrFullFallback,
+    /// Connection 1 succeeded and issued a `NewSessionTicket`, but
+    /// Connection 2 (whose `ClientHello` combines the hybrid ML-KEM key
+    /// share and `pre_shared_key` ticket) failed. Consistent with a
+    /// middlebox dropping oversized resumed `ClientHello` messages or a
+    /// server rejecting PSK + PQC resumption.
+    ResumptionBlocked,
+    /// Connection 1 itself failed, so session resumption could not be tested.
+    InitialHandshakeFailed,
+}
+
+impl ResumptionVerdict {
+    /// Returns `true` if resumption actively degraded or failed after a
+    /// healthy initial connection (`ResumptionBlocked` or
+    /// `ResumedDowngradedToClassic`).
+    pub fn is_degraded(self) -> bool {
+        matches!(
+            self,
+            Self::ResumptionBlocked | Self::ResumedDowngradedToClassic
+        )
+    }
+}
+
+impl fmt::Display for ResumptionVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+/// Telemetry collected by [`execute_resumption_probe`] (`--test-resumption`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumptionTelemetry {
+    /// Telemetry from Connection 1 (initial full handshake used to obtain
+    /// `NewSessionTicket`, RFC 8446 Section 4.6.1).
+    pub initial: HandshakeTelemetry,
+    /// `true` if `rustls` received and stored at least one TLS 1.3
+    /// `NewSessionTicket` on Connection 1.
+    pub ticket_received: bool,
+    /// Telemetry from Connection 2 (attempted PSK resumption), or `None` if
+    /// Connection 1 failed before a second attempt could run.
+    pub resumed: Option<HandshakeTelemetry>,
+    /// Exact wire length of Connection 2's `ClientHello` (carrying both the
+    /// hybrid key share and `pre_shared_key`), if sent.
+    pub resumed_client_hello_bytes: Option<u64>,
+    /// `rustls::HandshakeKind` observed on Connection 2 (`"Resumed"`,
+    /// `"Full"`, or `"FullWithHelloRetryRequest"`), if it succeeded.
+    pub handshake_kind: Option<String>,
+    /// Key exchange `NamedGroup` negotiated on Connection 2, if any.
+    pub negotiated_kx_group: Option<String>,
+    /// Deterministic diagnosis of TLS 1.3 PSK + PQC resumption.
+    pub verdict: ResumptionVerdict,
+    /// Concise explanation citing observed ticket receipt, `ClientHello`
+    /// sizes, `HandshakeKind`, and negotiated group.
+    pub summary: String,
+}
+
+/// `rustls::client::ClientSessionStore` wrapper around
+/// [`ClientSessionMemoryCache`] that signals a [`Notify`] immediately when a
+/// TLS 1.3 `NewSessionTicket` is received.
+#[derive(Debug)]
+struct ObservingSessionStore {
+    inner: ClientSessionMemoryCache,
+    ticket_received: AtomicBool,
+    notify: Notify,
+}
+
+impl ObservingSessionStore {
+    fn new() -> Self {
+        Self {
+            inner: ClientSessionMemoryCache::new(16),
+            ticket_received: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn has_ticket(&self) -> bool {
+        self.ticket_received.load(Ordering::Acquire)
+    }
+}
+
+impl ClientSessionStore for ObservingSessionStore {
+    fn set_kx_hint(&self, server_name: ServerName<'static>, group: NamedGroup) {
+        self.inner.set_kx_hint(server_name, group);
+    }
+
+    fn kx_hint(&self, server_name: &ServerName<'_>) -> Option<NamedGroup> {
+        self.inner.kx_hint(server_name)
+    }
+
+    fn set_tls12_session(&self, server_name: ServerName<'static>, value: Tls12ClientSessionValue) {
+        self.inner.set_tls12_session(server_name, value);
+    }
+
+    fn tls12_session(&self, server_name: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
+        self.inner.tls12_session(server_name)
+    }
+
+    fn remove_tls12_session(&self, server_name: &ServerName<'static>) {
+        self.inner.remove_tls12_session(server_name);
+    }
+
+    fn insert_tls13_ticket(
+        &self,
+        server_name: ServerName<'static>,
+        value: Tls13ClientSessionValue,
+    ) {
+        self.inner.insert_tls13_ticket(server_name, value);
+        self.ticket_received.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn take_tls13_ticket(
+        &self,
+        server_name: &ServerName<'static>,
+    ) -> Option<Tls13ClientSessionValue> {
+        self.inner.take_tls13_ticket(server_name)
+    }
+}
+
+/// Executes a two-connection TLS 1.3 PSK + hybrid PQC resumption audit
+/// (`--test-resumption`, RFC 8446 Sections 4.2.9, 4.2.11, and 4.6.1).
+///
+/// Connection 1 performs a full handshake to obtain a `NewSessionTicket`
+/// into an isolated in-memory `ClientSessionStore`; Connection 2 reuses the same
+/// `rustls::ClientConfig` so `rustls` attaches `pre_shared_key` alongside
+/// the hybrid ML-KEM key share, measuring the resulting `ClientHello` growth
+/// and verifying whether resumption succeeds without classical downgrade.
+///
+/// # Errors
+///
+/// Returns configuration errors ([`MlmtuError::InvalidChunkSize`],
+/// [`MlmtuError::InvalidTlsRecordSize`], [`MlmtuError::InvalidServerName`],
+/// [`MlmtuError::CaCertLoad`], [`MlmtuError::TlsConfig`], [`MlmtuError::Io`]).
+/// Network/TLS failures are returned inside [`ResumptionTelemetry`].
+pub async fn execute_resumption_probe(
+    config: ProbeConfig,
+    expected_group: HybridGroup,
+) -> Result<ResumptionTelemetry, MlmtuError> {
+    let profile = config.profile;
+    let chunk_size = match config.max_chunk_size {
+        Some(0) => return Err(MlmtuError::InvalidChunkSize),
+        Some(n) => n,
+        None => usize::MAX,
+    };
+    let server_name = ServerName::try_from(config.target_host.clone())
+        .map_err(|_| MlmtuError::InvalidServerName(config.target_host.clone()))?;
+
+    let store = Arc::new(ObservingSessionStore::new());
+    let mut client_cfg = build_client_config(&config)?;
+    client_cfg.resumption = Resumption::store(Arc::clone(&store) as Arc<dyn ClientSessionStore>);
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+
+    // Connection 1: full handshake + wait briefly for post-handshake NewSessionTicket.
+    let d1 = tokio::time::Instant::now() + config.timeout;
+    let tcp1 = match tokio::time::timeout_at(d1, TcpStream::connect(&config.target_addr)).await {
+        Ok(Ok(tcp)) => tcp,
+        Ok(Err(e)) => {
+            let initial = HandshakeTelemetry::failure(
+                profile,
+                FailureKind::TcpConnect,
+                format!("TCP connect to {} failed: {e}", config.target_addr),
+                StreamMetrics::default(),
+                0,
+            );
+            return Ok(ResumptionTelemetry {
+                summary: format!(
+                    "Initial handshake could not connect ({}).",
+                    initial.failure_reason.as_deref().unwrap_or("TCP error")
+                ),
+                initial,
+                ticket_received: false,
+                resumed: None,
+                resumed_client_hello_bytes: None,
+                handshake_kind: None,
+                negotiated_kx_group: None,
+                verdict: ResumptionVerdict::InitialHandshakeFailed,
+            });
+        }
+        Err(_) => {
+            let initial = HandshakeTelemetry::failure(
+                profile,
+                FailureKind::Timeout,
+                format!(
+                    "timeout: TCP connect to {} exceeded {} ms",
+                    config.target_addr,
+                    config.timeout.as_millis()
+                ),
+                StreamMetrics::default(),
+                0,
+            );
+            return Ok(ResumptionTelemetry {
+                summary: "Initial TCP connect timed out before resumption could run.".into(),
+                initial,
+                ticket_received: false,
+                resumed: None,
+                resumed_client_hello_bytes: None,
+                handshake_kind: None,
+                negotiated_kx_group: None,
+                verdict: ResumptionVerdict::InitialHandshakeFailed,
+            });
+        }
+    };
+    tcp1.set_nodelay(true)?;
+    let stream1 = FragmentedStream::new(tcp1, chunk_size, config.inter_chunk_delay)?;
+    let metrics1 = stream1.metrics_handle();
+
+    let started1 = Instant::now();
+    let out1 = tokio::time::timeout_at(d1, connector.connect(server_name.clone(), stream1)).await;
+    let dur1 = started1.elapsed().as_micros();
+    let wire1 = metrics1.snapshot();
+
+    let mut tls1 = match out1 {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            let initial = HandshakeTelemetry::failure(
+                profile,
+                FailureKind::from_handshake_error(&e),
+                format!("TLS handshake failed: {e}"),
+                wire1,
+                dur1,
+            );
+            return Ok(ResumptionTelemetry {
+                summary: format!(
+                    "Initial handshake failed ({}); resumption skipped.",
+                    initial.failure_reason.as_deref().unwrap_or("TLS error")
+                ),
+                initial,
+                ticket_received: false,
+                resumed: None,
+                resumed_client_hello_bytes: None,
+                handshake_kind: None,
+                negotiated_kx_group: None,
+                verdict: ResumptionVerdict::InitialHandshakeFailed,
+            });
+        }
+        Err(_) => {
+            let initial = HandshakeTelemetry::failure(
+                profile,
+                FailureKind::Timeout,
+                format!(
+                    "timeout: TLS handshake did not complete within the {} ms deadline",
+                    config.timeout.as_millis()
+                ),
+                wire1,
+                dur1,
+            );
+            return Ok(ResumptionTelemetry {
+                summary: "Initial TLS handshake timed out; resumption skipped.".into(),
+                initial,
+                ticket_received: false,
+                resumed: None,
+                resumed_client_hello_bytes: None,
+                handshake_kind: None,
+                negotiated_kx_group: None,
+                verdict: ResumptionVerdict::InitialHandshakeFailed,
+            });
+        }
+    };
+
+    let initial = telemetry_from_stream(profile, tls1.get_ref().1, wire1, dur1);
+
+    // Pump post-handshake reads briefly so rustls decrypts and stores the
+    // server's TLS 1.3 NewSessionTicket (RFC 8446 §4.6.1). Stops immediately
+    // once ObservingSessionStore signals a ticket.
+    let ticket_deadline =
+        tokio::time::Instant::now() + config.timeout.min(Duration::from_millis(250));
+    let mut scratch = [0u8; 64];
+    while !store.has_ticket() {
+        let notified = store.notify.notified();
+        tokio::select! {
+            _ = notified => break,
+            res = tokio::time::timeout_at(ticket_deadline, tls1.read(&mut scratch)) => {
+                match res {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(_)) => {}
+                }
+            }
+        }
+    }
+    drop(tls1);
+
+    let ticket_received = store.has_ticket();
+    if !ticket_received {
+        return Ok(ResumptionTelemetry {
+            summary: format!(
+                "Initial handshake succeeded ({} B ClientHello), but no TLS 1.3 NewSessionTicket \
+                 was received within 250 ms.",
+                initial.client_hello_bytes.unwrap_or(initial.bytes_sent)
+            ),
+            initial,
+            ticket_received: false,
+            resumed: None,
+            resumed_client_hello_bytes: None,
+            handshake_kind: None,
+            negotiated_kx_group: None,
+            verdict: ResumptionVerdict::NoTicketOrFullFallback,
+        });
+    }
+
+    // Connection 2: resumed handshake carrying hybrid key_share + pre_shared_key.
+    let d2 = tokio::time::Instant::now() + config.timeout;
+    let tcp2 = match tokio::time::timeout_at(d2, TcpStream::connect(&config.target_addr)).await {
+        Ok(Ok(tcp)) => tcp,
+        Ok(Err(e)) => {
+            let resumed = HandshakeTelemetry::failure(
+                profile,
+                FailureKind::TcpConnect,
+                format!("TCP connect to {} failed: {e}", config.target_addr),
+                StreamMetrics::default(),
+                0,
+            );
+            return Ok(ResumptionTelemetry {
+                summary: format!(
+                    "Ticket received, but second TCP connection failed ({}).",
+                    resumed.failure_reason.as_deref().unwrap_or("TCP error")
+                ),
+                initial,
+                ticket_received: true,
+                resumed: Some(resumed),
+                resumed_client_hello_bytes: None,
+                handshake_kind: None,
+                negotiated_kx_group: None,
+                verdict: ResumptionVerdict::ResumptionBlocked,
+            });
+        }
+        Err(_) => {
+            let resumed = HandshakeTelemetry::failure(
+                profile,
+                FailureKind::Timeout,
+                format!(
+                    "timeout: TCP connect to {} exceeded {} ms",
+                    config.target_addr,
+                    config.timeout.as_millis()
+                ),
+                StreamMetrics::default(),
+                0,
+            );
+            return Ok(ResumptionTelemetry {
+                summary: "Ticket received, but second TCP connection timed out.".into(),
+                initial,
+                ticket_received: true,
+                resumed: Some(resumed),
+                resumed_client_hello_bytes: None,
+                handshake_kind: None,
+                negotiated_kx_group: None,
+                verdict: ResumptionVerdict::ResumptionBlocked,
+            });
+        }
+    };
+    tcp2.set_nodelay(true)?;
+    let stream2 = FragmentedStream::new(tcp2, chunk_size, config.inter_chunk_delay)?;
+    let metrics2 = stream2.metrics_handle();
+
+    let started2 = Instant::now();
+    let out2 = tokio::time::timeout_at(d2, connector.connect(server_name, stream2)).await;
+    let dur2 = started2.elapsed().as_micros();
+    let wire2 = metrics2.snapshot();
+
+    let resumed = match out2 {
+        Ok(Ok(tls2)) => telemetry_from_stream(profile, tls2.get_ref().1, wire2, dur2),
+        Ok(Err(e)) => HandshakeTelemetry::failure(
+            profile,
+            FailureKind::from_handshake_error(&e),
+            format!("TLS resumption handshake failed: {e}"),
+            wire2,
+            dur2,
+        ),
+        Err(_) => HandshakeTelemetry::failure(
+            profile,
+            FailureKind::Timeout,
+            format!(
+                "timeout: TLS resumption handshake did not complete within {} ms",
+                config.timeout.as_millis()
+            ),
+            wire2,
+            dur2,
+        ),
+    };
+
+    let resumed_ch = resumed.client_hello_bytes;
+    let kind = resumed.handshake_kind.clone();
+    let kx = resumed.negotiated_kx_group.clone();
+    let expected_name = expected_group.hybrid_iana_name();
+    let init_ch = initial.client_hello_bytes.unwrap_or(initial.bytes_sent);
+
+    let (verdict, summary) = if !resumed.succeeded {
+        (
+            ResumptionVerdict::ResumptionBlocked,
+            format!(
+                "Initial handshake succeeded ({init_ch} B) and issued a ticket, but the resumed \
+                 ClientHello ({} B, hybrid key_share + PSK) failed ({}).",
+                resumed_ch.unwrap_or(resumed.bytes_sent),
+                resumed
+                    .failure_reason
+                    .as_deref()
+                    .unwrap_or("unknown failure")
+            ),
+        )
+    } else if kind.as_deref() != Some("Resumed") {
+        (
+            ResumptionVerdict::NoTicketOrFullFallback,
+            format!(
+                "Ticket was offered in a {} B ClientHello, but the server performed a {} \
+                 handshake instead of resuming (group {}).",
+                resumed_ch.unwrap_or(resumed.bytes_sent),
+                kind.as_deref().unwrap_or("Full"),
+                kx.as_deref().unwrap_or("-")
+            ),
+        )
+    } else if kx.as_deref() == Some(expected_name) {
+        (
+            ResumptionVerdict::PqcResumed,
+            format!(
+                "TLS 1.3 PSK resumption succeeded with {expected_name} (ClientHello grew from \
+                 {init_ch} B to {} B).",
+                resumed_ch.unwrap_or(resumed.bytes_sent)
+            ),
+        )
+    } else {
+        (
+            ResumptionVerdict::ResumedDowngradedToClassic,
+            format!(
+                "TLS 1.3 PSK resumed ({} B ClientHello), but downgraded key exchange from \
+                 {expected_name} to {}.",
+                resumed_ch.unwrap_or(resumed.bytes_sent),
+                kx.as_deref().unwrap_or("none (psk_ke)")
+            ),
+        )
+    };
+
+    Ok(ResumptionTelemetry {
+        initial,
+        ticket_received: true,
+        resumed: Some(resumed),
+        resumed_client_hello_bytes: resumed_ch,
+        handshake_kind: kind,
+        negotiated_kx_group: kx,
+        verdict,
+        summary,
+    })
 }
 
 #[cfg(test)]
@@ -787,6 +1327,8 @@ mod tests {
             inter_chunk_delay: None,
             timeout: Duration::from_secs(5),
             allow_invalid_certs: true,
+            extra_root_certs: Vec::new(),
+            alpn_protocols: Vec::new(),
         }
     }
 
@@ -1186,6 +1728,267 @@ mod tests {
             serde_json::to_value(FailureKind::Timeout)?["kind"],
             "Timeout"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ca_cert_pem_validates_three_cert_chain_without_insecure() -> anyhow::Result<()> {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+        let mut root_params = CertificateParams::new(Vec::<String>::new())?;
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root_key = KeyPair::generate()?;
+        let root_cert = root_params.self_signed(&root_key)?;
+
+        let mut int_params = CertificateParams::new(Vec::<String>::new())?;
+        int_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let int_key = KeyPair::generate()?;
+        let int_cert = int_params.signed_by(&int_key, &root_cert, &root_key)?;
+
+        let leaf_params = CertificateParams::new(vec!["localhost".to_string()])?;
+        let leaf_key = KeyPair::generate()?;
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &int_cert, &int_key)?;
+
+        let chain = vec![leaf_cert.der().clone(), int_cert.der().clone()];
+        let server_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+        let server_config =
+            ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_no_client_auth()
+                .with_single_cert(chain, server_key)?;
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        let mut sink = Vec::new();
+                        let _ = tls.read_to_end(&mut sink).await;
+                    }
+                });
+            }
+        });
+
+        // 1. Without --ca-cert and without --insecure => CertificateRejected.
+        let mut untrusted = config(addr, KeyExchangeProfile::HybridX25519MlKem768);
+        untrusted.allow_invalid_certs = false;
+        let fail = execute_tls_probe(untrusted).await?;
+        assert!(!fail.succeeded);
+        assert_eq!(fail.failure_kind, Some(FailureKind::CertificateRejected));
+
+        // 2. With --ca-cert loading the root PEM and allow_invalid_certs=false => PASS!
+        let pem_path = std::env::temp_dir().join(format!(
+            "mlmtu-test-ca-{}-{}.pem",
+            std::process::id(),
+            addr.port()
+        ));
+        std::fs::write(&pem_path, root_cert.pem())?;
+        let extra_roots = load_ca_certs_from_pem(&pem_path)?;
+        let _ = std::fs::remove_file(&pem_path);
+        assert_eq!(extra_roots.len(), 1);
+
+        let mut trusted = config(addr, KeyExchangeProfile::HybridX25519MlKem768);
+        trusted.allow_invalid_certs = false;
+        trusted.extra_root_certs = extra_roots;
+        let ok = execute_tls_probe(trusted).await?;
+        assert!(ok.succeeded, "{:?}", ok.failure_reason);
+        assert_eq!(ok.negotiated_kx_group.as_deref(), Some("X25519MLKEM768"));
+        assert_eq!(ok.server_cert_chain_len, Some(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alpn_negotiation_reports_exact_protocol_and_server_policy() -> anyhow::Result<()> {
+        let CertifiedKey { cert, key_pair } =
+            generate_simple_self_signed(vec!["localhost".to_string()])?;
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+        let mut server_config =
+            ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], key)?;
+        server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        let mut sink = Vec::new();
+                        let _ = tls.read_to_end(&mut sink).await;
+                    }
+                });
+            }
+        });
+
+        let mut h2_cfg = config(addr, KeyExchangeProfile::HybridX25519MlKem768);
+        h2_cfg.alpn_protocols = parse_alpn_list("h2, http/1.1");
+        let h2 = execute_tls_probe(h2_cfg).await?;
+        assert!(h2.succeeded, "{:?}", h2.failure_reason);
+        assert_eq!(h2.negotiated_alpn.as_deref(), Some("h2"));
+        assert_eq!(h2.handshake_kind.as_deref(), Some("Full"));
+
+        let mut h1_cfg = config(addr, KeyExchangeProfile::HybridX25519MlKem768);
+        h1_cfg.alpn_protocols = parse_alpn_list("http/1.1");
+        let h1 = execute_tls_probe(h1_cfg).await?;
+        assert!(h1.succeeded, "{:?}", h1.failure_reason);
+        assert_eq!(h1.negotiated_alpn.as_deref(), Some("http/1.1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resumption_probe_succeeds_with_psk_pqc_and_detects_middlebox_blocking_over_1800_bytes(
+    ) -> anyhow::Result<()> {
+        use rustls::server::ProducesTickets;
+        use tokio::io::AsyncWriteExt;
+
+        /// Wraps `aws_lc_rs::Ticketer` with realistic CDN-sized opaque ticket
+        /// padding so the resumed `ClientHello` (X25519MLKEM768 + PSK) exceeds
+        /// 1,800 B while keeping all ticket encryption inside `aws-lc-rs`.
+        #[derive(Debug)]
+        struct PaddedTicketer {
+            inner: Arc<dyn ProducesTickets>,
+            pad_len: usize,
+        }
+
+        impl ProducesTickets for PaddedTicketer {
+            fn enabled(&self) -> bool {
+                self.inner.enabled()
+            }
+            fn lifetime(&self) -> u32 {
+                self.inner.lifetime()
+            }
+            fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+                let mut ct = self.inner.encrypt(plain)?;
+                ct.resize(ct.len() + self.pad_len, 0x5A);
+                Some(ct)
+            }
+            fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+                if cipher.len() < self.pad_len {
+                    return None;
+                }
+                self.inner.decrypt(&cipher[..cipher.len() - self.pad_len])
+            }
+        }
+
+        let CertifiedKey { cert, key_pair } =
+            generate_simple_self_signed(vec!["localhost".to_string()])?;
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+        let mut server_config =
+            ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], key)?;
+        server_config.ticketer = Arc::new(PaddedTicketer {
+            inner: aws_lc_rs::Ticketer::new()?,
+            pad_len: 320,
+        });
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let server_addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        // Flush post-handshake NewSessionTicket messages cleanly.
+                        let _ = tls.flush().await;
+                        let mut sink = Vec::new();
+                        let _ = tls.read_to_end(&mut sink).await;
+                    }
+                });
+            }
+        });
+
+        // 1. Direct to ticket-capable PQC server => PqcResumed with CH > 1,800 B.
+        let direct = execute_resumption_probe(
+            config(
+                server_addr,
+                KeyExchangeProfile::BrowserLikeHybridWithFallback,
+            ),
+            HybridGroup::X25519MlKem768,
+        )
+        .await?;
+        assert!(direct.initial.succeeded, "{direct:?}");
+        assert!(direct.ticket_received, "{direct:?}");
+        assert_eq!(direct.verdict, ResumptionVerdict::PqcResumed, "{direct:?}");
+        assert_eq!(direct.handshake_kind.as_deref(), Some("Resumed"));
+        assert_eq!(
+            direct.negotiated_kx_group.as_deref(),
+            Some("X25519MLKEM768")
+        );
+        assert!(
+            direct.resumed_client_hello_bytes.is_some_and(|b| b > 1800),
+            "expected resumed ClientHello > 1800 B, got {:?}",
+            direct.resumed_client_hello_bytes
+        );
+        assert!(
+            direct.resumed_client_hello_bytes > direct.initial.client_hello_bytes,
+            "resumed={:?} initial={:?}",
+            direct.resumed_client_hello_bytes,
+            direct.initial.client_hello_bytes
+        );
+
+        // 2. Behind a local middlebox blocking ClientHello > 1,800 B:
+        // Connection 1 (~1,459 B) passes & gets ticket; Connection 2 (>1,800 B) is dropped!
+        let mbox_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mbox_addr = mbox_listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = mbox_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut record = Vec::new();
+                    let mut buf = vec![0u8; 16 * 1024];
+                    loop {
+                        let Ok(n) = client.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        record.extend_from_slice(&buf[..n]);
+                        if record.len() < 5 {
+                            continue;
+                        }
+                        let len = usize::from(u16::from_be_bytes([record[3], record[4]]));
+                        if len + 5 > 1800 {
+                            return;
+                        }
+                        if record.len() >= 5 + len {
+                            break;
+                        }
+                    }
+                    if let Ok(mut up) = TcpStream::connect(server_addr).await {
+                        if up.write_all(&record).await.is_ok() {
+                            let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let blocked = execute_resumption_probe(
+            config(mbox_addr, KeyExchangeProfile::BrowserLikeHybridWithFallback),
+            HybridGroup::X25519MlKem768,
+        )
+        .await?;
+        assert!(blocked.initial.succeeded, "{blocked:?}");
+        assert!(blocked.ticket_received, "{blocked:?}");
+        assert_eq!(
+            blocked.verdict,
+            ResumptionVerdict::ResumptionBlocked,
+            "{blocked:?}"
+        );
+        assert!(blocked.verdict.is_degraded());
+        assert!(
+            blocked.resumed_client_hello_bytes.is_some_and(|b| b > 1800),
+            "expected blocked resumed ClientHello > 1800 B, got {:?}",
+            blocked.resumed_client_hello_bytes
+        );
+        assert!(blocked.resumed.as_ref().is_some_and(|r| !r.succeeded));
         Ok(())
     }
 }

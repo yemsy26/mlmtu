@@ -15,9 +15,9 @@ Hybrid post-quantum key agreement (`X25519MLKEM768`, IANA `0x11EC`; `secp256r1ML
 
 `mlmtu` separates server-side PQC capability from middlebox/MTU interference using deterministic probe matrices against a single resolved IP:
 
-- **TCP matrix (4 probes):** Classic baseline (`X25519`/`P-256`/`P-384`), Hybrid PQC unsegmented, Hybrid PQC segmented (`--mtu-chunk` and optional TLS record splitting via `--tls-record-size`), and Browser-style `[hybrid, classic]` fallback—plus passive `HelloRetryRequest` detection (RFC 8446 §4.1.4) and server certificate chain DER sizing.
-- **QUIC matrix (`--proto quic` or `both`, 3 probes):** Classic QUIC, Hybrid PQC QUIC, and Browser-style QUIC over UDP with configurable `--quic-initial-mtu`, capturing UDP datagram counts, Initial packet splits, QUIC `Retry` packets, RFC 9002 packet loss & PTO retransmissions, and negotiated key exchange group.
-- **Fleet coverage & CI/CD:** Multi-IP VIP auditing (`--all-ips` with per-IP asymmetry detection), direct VIP pinning with SNI preserved (`--connect-to <IP>`), concurrent batch scanning (`--file` + `--concurrency`), historical regression diffing (`mlmtu diff <before.json> <after.json>`), `--repeat` consensus, `--sweep` binary-search threshold finder, and **SARIF 2.1.0** (`--format sarif`) for GitHub Code Scanning.
+- **TCP matrix (4 probes + optional PSK resumption):** Classic baseline (`X25519`/`P-256`/`P-384`), Hybrid PQC unsegmented, Hybrid PQC segmented (`--mtu-chunk` and optional TLS record splitting via `--tls-record-size`), Browser-style `[hybrid, classic]` fallback, and optional two-connection TLS 1.3 PSK + PQC resumption (`--test-resumption`)—with custom CA trust (`--ca-cert`), ALPN (`--alpn`), passive `HelloRetryRequest` detection (RFC 8446 §4.1.4), and server certificate chain DER sizing.
+- **QUIC matrix (`--proto quic` or `both`, 3 probes + optional MTU sweep):** Classic QUIC, Hybrid PQC QUIC, and Browser-style QUIC over UDP with configurable `--quic-initial-mtu` and ascending/binary-search `--quic-sweep` (`1228..=1500` B), capturing UDP datagram counts, Initial packet splits, QUIC `Retry` packets, RFC 9002 packet loss & PTO retransmissions, and negotiated key exchange group.
+- **Fleet coverage, JSON contract & CI/CD:** Multi-IP VIP auditing (`--all-ips` with per-IP asymmetry detection), direct VIP pinning with SNI preserved (`--connect-to <IP>`), concurrent batch scanning (`--file` + `--concurrency`), explicit `schema_version` with backwards-compatible historical diffing (`mlmtu diff <before.json> <after.json>`), `--repeat` consensus, `--sweep` binary-search threshold finder, and **SARIF 2.1.0** (`--format sarif`) for GitHub Code Scanning.
 
 ## Example Output
 
@@ -73,7 +73,7 @@ docker run --rm mlmtu --target cloudflare.com --proto both
 
 ```yaml
 - name: Audit PQC TLS & QUIC resilience
-  uses: yemsy26/mlmtu@v0.4.0
+  uses: yemsy26/mlmtu@v0.5.0
   with:
     target: api.example.com
     proto: both
@@ -100,6 +100,12 @@ mlmtu --target api.example.com --connect-to 198.51.100.10
 # Split the hybrid ClientHello across multiple 0x16 TLS records (RFC 8446 §5.1)
 mlmtu --target cloudflare.com --tls-record-size 512 --mtu-chunk 16384
 
+# Audit an internal PKI endpoint with a corporate root CA, ALPN h2, and TLS 1.3 PSK+PQC resumption
+mlmtu --target internal.corp --ca-cert corp-root.pem --alpn h2,http/1.1 --test-resumption
+
+# Pinpoint the functional UDP initial MTU ceiling over QUIC/HTTP/3 (1228..=1500 B)
+mlmtu --target cloudflare.com -4 --proto quic --quic-sweep
+
 # Audit a list of targets concurrently (supports host, host:port, [ipv6]:port, # comments)
 mlmtu --file targets.txt --concurrency 8 --proto both --format json > today.json
 
@@ -123,6 +129,10 @@ mlmtu diff baseline.json today.json --format sarif > regressions.sarif
 | `--mtu-chunk <BYTES>` | `512` | Maximum bytes per TCP write in the segmented hybrid probe (`> 0`). |
 | `--tls-record-size <BYTES>` | none | Cap TLS 1.3 handshake record size (`32..=16389` B, RFC 8446 §5.1) on segmented TCP probes, splitting `ClientHello` across multiple `0x16` TLS records. |
 | `--quic-initial-mtu <BYTES>` | `1228` | Initial QUIC IP-layer MTU (`>= 1228`, RFC 9000 §14.1). |
+| `--quic-sweep` | `false` | Sweep ascending QUIC initial MTUs (`1228..=1500` B) with binary search to pinpoint UDP MTU ceiling. |
+| `--alpn <LIST>` | none | Comma-separated ALPN protocol list for TCP probes (e.g. `h2,http/1.1`, RFC 7301). |
+| `--ca-cert <PATH>` | none | PEM file with additional corporate/private root CAs appended to `webpki-roots` (conflicts with `--insecure`). |
+| `--test-resumption` | `false` | Run a two-connection TLS 1.3 PSK + hybrid PQC resumption audit (`NewSessionTicket` + resumed `ClientHello`). |
 | `--delay-ms <MS>` | none | Optional non-blocking pause between consecutive segments in TCP segmented probes. |
 | `--timeout-ms <MS>` | `5000` | Per-probe deadline in milliseconds. |
 | `--repeat <N>` | `1` | Repeat the TCP matrix `N` times (`>= 1`); disagreement yields `Inconclusive`. |
@@ -142,8 +152,9 @@ mlmtu diff baseline.json today.json --format sarif > regressions.sarif
 
 ## Architecture & Methodology
 
-- **Zero custom cryptography & pure `aws-lc-rs`:** All TLS 1.3 and QUIC cryptographic operations delegate to `rustls` (`0.23`) and `s2n-quic` (`1.93` via `s2n-quic-rustls`) backed exclusively by `aws-lc-rs`. `ring` is completely absent across all targets and dev-dependencies, enforced on every CI push via `cargo tree -e all --target all -i ring`.
-- **Why `s2n-quic` over `quinn`:** `s2n-quic` natively exposes `on_key_exchange_group` from `rustls` (without unstable feature flags), provides a typed zero-overhead event subscriber (`DatagramSent`, `PacketSent` including RFC 9002 §6.2 PTO retransmissions, `PacketReceived` including `Retry`, `PacketLost`, `MtuUpdated`), supports `with_initial_mtu` + `with_gso_disabled()`, and keeps the entire dependency tree 100% `ring`-free on every target.
+- **Zero custom cryptography & pure `aws-lc-rs`:** All TLS 1.3 and QUIC cryptographic operations delegate to `rustls` (`0.23`) and `s2n-quic` (`1.94` via `s2n-quic-rustls`) backed exclusively by `aws-lc-rs`. `ring` is completely absent across all targets and dev-dependencies, enforced on every CI push via `cargo tree -e all --target all -i ring`.
+- **Why `s2n-quic` over `quinn`:** `s2n-quic` natively exposes `on_key_exchange_group` from `rustls` (without unstable feature flags), provides a typed zero-overhead event subscriber (`DatagramSent`, `PacketSent` including RFC 9002 §6.2 PTO retransmissions, `PacketReceived` including `Retry`, `PacketLost`, `MtuUpdated`), supports `with_initial_mtu` + `with_gso_disabled()` (and a `#![forbid(unsafe_code)]` `MtuPinnedUdpIo` provider on Windows/macOS so `--quic-sweep` operates consistently across all 3 OSes), and keeps the entire dependency tree 100% `ring`-free on every target.
+- **Versioned JSON contract (`schema_version`):** Reports emit `schema_version: 1` while retaining full backwards-compatible deserialization (`#[serde(default)]`) for legacy `v0.2.0`–`v0.4.0` snapshots, enforced by committed golden fixtures in `tests/fixtures/` and `tests/json_compat.rs`.
 - **Bidirectional passive TLS record telemetry (`FragmentedStream`):** Wraps `tokio::net::TcpStream` with `TCP_NODELAY`, caps outbound writes, supports optional TLS 1.3 record-level splitting via `rustls::ClientConfig::max_fragment_size` (`--tls-record-size`), and passively parses outbound `ClientHello` record counts/bytes (including multi-record flights), inbound `ServerHello` record bytes, RFC 8446 §4.1.4 `HelloRetryRequest` magic random detection, `time_to_first_server_byte_us`, and `read_syscalls` using lock-free `Arc`-shared atomics (`MetricsHandle`), alongside server certificate chain DER sizing from `rustls::Connection::peer_certificates()`.
 - **Typed failure classification (`FailureKind`):** Inspects `rustls::Error`, `io::ErrorKind`, and QUIC `CRYPTO_ERROR` (`0x0100..=0x01FF`, RFC 9001 §4.8) to distinguish explicit TLS alerts (`TlsAlert`) from silent path drops (`PeerReset`, `PeerEof`, `Timeout`), certificate errors (`CertificateRejected`), and connect failures (`TcpConnect`).
 - **Strict safety invariants:** `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and compile-time denial of `unwrap_used`, `expect_used`, `panic`, `todo`, and `unimplemented` outside `#[cfg(test)]`.

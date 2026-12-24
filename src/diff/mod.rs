@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::batch::BatchReport;
 use crate::quic::QuicMatrixReport;
 use crate::report::{quic_health_rank, DualProtoReport, ProbeMatrixReport};
-use crate::MlmtuError;
+use crate::{MlmtuError, REPORT_SCHEMA_VERSION};
 
 /// Any JSON report produced by `mlmtu --json` / `--format json`.
 #[derive(Debug, Clone)]
@@ -75,6 +75,10 @@ pub struct TargetDiff {
 /// Aggregated regression diff across two snapshots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffReport {
+    /// Explicit JSON schema version (`1` since `v0.5.0`; `0` on legacy
+    /// snapshots that omit the field).
+    #[serde(default)]
+    pub schema_version: u32,
     /// `mlmtu` crate version.
     pub tool_version: String,
     /// Path or label of the baseline (`before`) report.
@@ -385,6 +389,7 @@ pub fn diff_snapshots(
     }
 
     DiffReport {
+        schema_version: REPORT_SCHEMA_VERSION,
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         before_source,
         after_source,
@@ -415,6 +420,8 @@ mod tests {
             negotiated_kx_group: ok.then(|| profile.iana_name().to_string()),
             negotiated_cipher_suite: None,
             protocol_version: None,
+            negotiated_alpn: None,
+            handshake_kind: ok.then(|| "Full".into()),
             handshake_duration_us: 1000,
             bytes_sent: 1500,
             client_hello_bytes: Some(1420),
@@ -583,6 +590,7 @@ mod tests {
             error: None,
         };
         let before = BatchReport {
+            schema_version: REPORT_SCHEMA_VERSION,
             tool_version: "0.4.0".into(),
             proto: ProtoMode::Tcp,
             hybrid_group: HybridGroup::X25519MlKem768,

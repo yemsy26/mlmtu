@@ -2,6 +2,21 @@
 
 All notable changes to `mlmtu` are documented in this file.
 
+## [0.5.0] - 2026-12-24
+
+### Added
+- **Custom corporate root CA trust store (`--ca-cert <PEM>`):** Loads PEM X.509 trust anchors via `rustls::pki_types::pem::PemObject` (`load_ca_certs_from_pem`) and appends them to `webpki-roots` on both TCP and QUIC probes so internal PKI endpoints can be audited with full X.509 validation without `--insecure`.
+- **TCP ALPN negotiation (`--alpn <PROTO1,PROTO2>`):** Passes caller-specified ALPN protocol lists (RFC 7301, e.g. `h2,http/1.1`) through `rustls::ClientConfig::alpn_protocols` and records `negotiated_alpn` and `handshake_kind` in `HandshakeTelemetry`.
+- **TLS 1.3 PSK + hybrid PQC session resumption audit (`--test-resumption`):** Executes a two-connection resumption probe (`execute_resumption_probe`) using `rustls::client::ClientSessionStore` + `ClientConnection::handshake_kind()`. Captures `NewSessionTicket` receipt, measures `resumed_client_hello_bytes` (hybrid `key_share` + `pre_shared_key`), diagnoses `PqcResumed` / `ResumedDowngradedToClassic` / `NoTicketOrFullFallback` / `ResumptionBlocked`, emits SARIF rule `MLMTU008` on degradation, and escalates exit code to `2`.
+- **QUIC initial MTU ceiling sweep (`--quic-sweep`):** Sweeps ascending pinned QUIC initial MTUs (`1228..=1500` B) with binary search down to a `<= 16 B` window (`QuicMtuSweepReport`). Includes a `#![forbid(unsafe_code)]` cross-platform `MtuPinnedUdpIo` provider so Windows and macOS honor configured initial/base MTUs up to `1500 B` (while Linux continues using `s2n-quic`'s native `IP_PMTUDISC_PROBE` `IoBuilder`).
+- **Explicit JSON contract (`schema_version`) & golden compatibility fixtures:** Added `REPORT_SCHEMA_VERSION = 1` (`#[serde(default)]` -> `0` on legacy snapshots) across `ProbeMatrixReport`, `QuicMatrixReport`, `DualProtoReport`, `BatchReport`, and `DiffReport`, verified by committed golden fixtures (`v0.2.0`, `v0.3.0`, `v0.4.0`, `v0.5.0`) in `tests/fixtures/` and `tests/json_compat.rs`.
+- **Expanded test suite (72 tests):** Added deterministic local tests for 3-cert `rcgen` `--ca-cert` validation, ALPN policy selection, PSK+PQC resumption and middlebox blocking over `1,800 B`, UDP `> 1,320 B` drop proxy `--quic-sweep` ceiling (`<= 16 B`), CLI E2E coverage, and cross-version golden JSON/diff/SARIF compatibility.
+
+### Changed
+- Aligned `s2n-quic` (`1.94`) and `s2n-quic-core` (`0.94`) in `Cargo.toml` (zero new crates in dependency graph, zero `ring` across all targets).
+- `ProbeMatrixReport::exit_code()` escalates a `0` verdict to `2` when `--test-resumption` reports `ResumptionBlocked` or `ResumedDowngradedToClassic`.
+- Updated `action.yml` default `version` to `v0.5.0` and added `ca-cert`, `alpn`, `test-resumption`, and `quic-sweep` inputs.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

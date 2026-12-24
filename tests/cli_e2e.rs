@@ -541,3 +541,162 @@ async fn cli_connect_to_preserves_sni_and_tls_record_size_splits_records() -> an
     assert!(String::from_utf8_lossy(&bad_fam.stderr).contains("IP family"));
     Ok(())
 }
+
+#[tokio::test]
+async fn cli_ca_cert_alpn_resumption_and_quic_sweep_e2e() -> anyhow::Result<()> {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+    // 1. 3-cert rcgen chain (root -> intermediate -> leaf) with ALPN ["h2", "http/1.1"].
+    let mut root_params = CertificateParams::new(Vec::<String>::new())?;
+    root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let root_key = KeyPair::generate()?;
+    let root_cert = root_params.self_signed(&root_key)?;
+
+    let mut int_params = CertificateParams::new(Vec::<String>::new())?;
+    int_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let int_key = KeyPair::generate()?;
+    let int_cert = int_params.signed_by(&int_key, &root_cert, &root_key)?;
+
+    let leaf_params = CertificateParams::new(vec!["localhost".to_string()])?;
+    let leaf_key = KeyPair::generate()?;
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &int_cert, &int_key)?;
+
+    let chain = vec![leaf_cert.der().clone(), int_cert.der().clone()];
+    let server_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+    let mut server_config =
+        ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(chain, server_key)?;
+    server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let tcp_port = listener.local_addr()?.port().to_string();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let _ = tls.flush().await;
+                    let mut sink = Vec::new();
+                    let _ = tls.read_to_end(&mut sink).await;
+                }
+            });
+        }
+    });
+
+    // Without --ca-cert and without --insecure => CertificateRejected (exit 1).
+    let untrusted = run_cli(&[
+        "--target",
+        "localhost",
+        "--connect-to",
+        "127.0.0.1",
+        "--port",
+        &tcp_port,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(untrusted.status.code(), Some(1));
+    let untrusted_json: serde_json::Value = serde_json::from_slice(&untrusted.stdout)?;
+    assert_eq!(
+        untrusted_json["baseline_classic"]["failure_kind"]["kind"],
+        "CertificateRejected"
+    );
+
+    // With --ca-cert + --alpn h2,http/1.1 + --test-resumption (NO --insecure!) => exit 0.
+    let ca_file = std::env::temp_dir().join(format!(
+        "mlmtu-e2e-ca-{}-{}.pem",
+        std::process::id(),
+        tcp_port
+    ));
+    std::fs::write(&ca_file, root_cert.pem())?;
+    let ca_str = ca_file.to_string_lossy().to_string();
+
+    let trusted = run_cli(&[
+        "--target",
+        "localhost",
+        "--connect-to",
+        "127.0.0.1",
+        "--port",
+        &tcp_port,
+        "--ca-cert",
+        &ca_str,
+        "--alpn",
+        "h2,http/1.1",
+        "--test-resumption",
+        "--json",
+    ])
+    .await?;
+    let _ = std::fs::remove_file(&ca_file);
+    assert_eq!(
+        trusted.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&trusted.stdout)?;
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["verdict"], "PqcReadyAndFragmentResilient");
+    assert_eq!(report["hybrid_pqc_full"]["negotiated_alpn"], "h2");
+    assert_eq!(report["resumption"]["verdict"], "PqcResumed");
+    assert_eq!(report["resumption"]["handshake_kind"], "Resumed");
+    assert_eq!(
+        report["resumption"]["negotiated_kx_group"],
+        "X25519MLKEM768"
+    );
+
+    // 2. QUIC PQC server + --quic-sweep => schema_version 1 & mtu_sweep ceiling == 1500.
+    let CertifiedKey { cert, key_pair } =
+        generate_simple_self_signed(vec!["localhost".to_string()])?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+    let mut quic_srv_cfg =
+        ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)?;
+    quic_srv_cfg.alpn_protocols = vec![b"h3".to_vec()];
+    let mut quic_srv = s2n_quic::Server::builder()
+        .with_tls(s2n_quic::provider::tls::rustls::Server::from(Arc::new(
+            quic_srv_cfg,
+        )))
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .with_io("127.0.0.1:0")
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .start()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let quic_port = quic_srv.local_addr()?.port().to_string();
+    tokio::spawn(async move {
+        while let Some(mut conn) = quic_srv.accept().await {
+            tokio::spawn(async move {
+                let _ = conn.accept_bidirectional_stream().await;
+            });
+        }
+    });
+
+    let quic_out = run_cli(&[
+        "--target",
+        "localhost",
+        "--connect-to",
+        "127.0.0.1",
+        "--port",
+        &quic_port,
+        "--proto",
+        "quic",
+        "--quic-sweep",
+        "--insecure",
+        "--json",
+    ])
+    .await?;
+    assert_eq!(
+        quic_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&quic_out.stderr)
+    );
+    let quic_json: serde_json::Value = serde_json::from_slice(&quic_out.stdout)?;
+    assert_eq!(quic_json["schema_version"], 1);
+    assert_eq!(quic_json["verdict"], "QuicPqcReady");
+    assert_eq!(quic_json["mtu_sweep"]["max_passing_mtu_bytes"], 1500);
+    assert!(quic_json["mtu_sweep"]["min_failing_mtu_bytes"].is_null());
+    Ok(())
+}

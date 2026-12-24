@@ -7,8 +7,10 @@
 //! packet loss, path MTU updates, and exact negotiated key exchange groups.
 
 pub mod probe;
+mod udp_io;
 
 pub use probe::{
     execute_quic_probe, run_quic_matrix, QuicHandshakeTelemetry, QuicMatrixConfig,
-    QuicMatrixReport, QuicProbeConfig, QuicVerdict, MIN_QUIC_INITIAL_MTU,
+    QuicMatrixReport, QuicMtuSweepReport, QuicMtuSweepStep, QuicProbeConfig, QuicVerdict,
+    MAX_QUIC_SWEEP_MTU, MIN_QUIC_INITIAL_MTU,
 };

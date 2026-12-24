@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use comfy_table::presets::UTF8_FULL_CONDENSED;
 use comfy_table::{ContentArrangement, Table};
+use rustls::pki_types::CertificateDer;
 use rustls::AlertDescription;
 use s2n_quic::client::Connect;
 use s2n_quic::connection;
@@ -26,13 +27,22 @@ use s2n_quic::provider::io::tokio::Builder as IoBuilder;
 use s2n_quic::Client;
 use serde::{Deserialize, Serialize};
 
+use crate::quic::udp_io::MtuPinnedUdpIo;
 use crate::tls::probe::build_tls_client_config;
 use crate::tls::{FailureKind, HybridGroup, KeyExchangeProfile};
-use crate::MlmtuError;
+use crate::{MlmtuError, REPORT_SCHEMA_VERSION};
 
 /// Minimum QUIC initial IP-layer MTU (1,200 B QUIC payload per RFC 9000
 /// Section 14.1 + 20 B IPv4 header + 8 B UDP header).
 pub const MIN_QUIC_INITIAL_MTU: u16 = 1228;
+/// Maximum IP-layer MTU probed by `--quic-sweep` (standard Ethernet MTU).
+pub const MAX_QUIC_SWEEP_MTU: u16 = 1500;
+/// Ascending canonical IP-layer MTUs probed during `--quic-sweep`.
+const CANONICAL_QUIC_SWEEP_MTUS: [u16; 6] = [1228, 1280, 1350, 1420, 1492, 1500];
+/// Stop binary search once `fail_hi - pass_lo <= QUIC_SWEEP_TOLERANCE_BYTES`.
+const QUIC_SWEEP_TOLERANCE_BYTES: u16 = 16;
+/// Hard upper bound on binary search iterations during `--quic-sweep`.
+const MAX_QUIC_BINARY_SEARCH_STEPS: usize = 8;
 
 /// ALPN protocol offered on QUIC probes (HTTP/3, RFC 9114).
 const H3_ALPN: &[&[u8]] = &[b"h3"];
@@ -48,10 +58,17 @@ pub struct QuicProbeConfig {
     pub profile: KeyExchangeProfile,
     /// Initial IP-layer MTU in bytes (`>= 1228`, RFC 9000 Section 14.1).
     pub initial_mtu: u16,
+    /// When `true`, also pins `s2n-quic`'s `base_mtu` to `initial_mtu` so
+    /// PMTUD/black-hole recovery cannot silently fall back to 1,228 B during
+    /// `--quic-sweep` ceiling probes.
+    pub pin_base_mtu: bool,
     /// Deadline for completing the QUIC handshake.
     pub timeout: Duration,
     /// Disables X.509 certificate chain and hostname validation (lab only).
     pub allow_invalid_certs: bool,
+    /// Additional X.509 trust anchors appended to `webpki-roots` when
+    /// `allow_invalid_certs` is `false`.
+    pub extra_root_certs: Vec<CertificateDer<'static>>,
 }
 
 /// Wire-level measurements and outcome of one QUIC handshake probe.
@@ -331,36 +348,76 @@ pub async fn execute_quic_probe(
         return Err(MlmtuError::InvalidQuicMtu(config.initial_mtu));
     }
 
-    let tls_config =
-        build_tls_client_config(config.profile, config.allow_invalid_certs, H3_ALPN, None)?;
+    let h3_alpn: Vec<Vec<u8>> = H3_ALPN.iter().map(|p| p.to_vec()).collect();
+    let tls_config = build_tls_client_config(
+        config.profile,
+        config.allow_invalid_certs,
+        &config.extra_root_certs,
+        &h3_alpn,
+        None,
+    )?;
     let tls_provider = s2n_quic::provider::tls::rustls::Client::from(Arc::new(tls_config));
 
     let bind_addr = match config.target_addr {
         SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
     };
-    let io_provider = IoBuilder::default()
-        .with_receive_address(bind_addr)
-        .map_err(|e| MlmtuError::QuicConfig(format!("UDP bind {bind_addr} failed: {e}")))?
-        .with_max_mtu(config.initial_mtu.max(1500))
-        .map_err(|e| MlmtuError::QuicConfig(format!("max_mtu failed: {e}")))?
-        .with_initial_mtu(config.initial_mtu)
-        .map_err(|e| MlmtuError::QuicConfig(format!("initial_mtu failed: {e}")))?
-        .with_gso_disabled()
-        .map_err(|e| MlmtuError::QuicConfig(format!("disabling GSO failed: {e}")))?
-        .build()
-        .map_err(|e| MlmtuError::QuicConfig(format!("QUIC IO build failed: {e}")))?;
-
     let (subscriber, collector) = QuicTelemetrySubscriber::new();
-    let client = Client::builder()
-        .with_tls(tls_provider)
-        .map_err(|e| MlmtuError::QuicConfig(format!("QUIC TLS provider error: {e}")))?
-        .with_io(io_provider)
-        .map_err(|e| MlmtuError::QuicConfig(format!("QUIC IO provider error: {e}")))?
-        .with_event(subscriber)
-        .map_err(|e| MlmtuError::QuicConfig(format!("QUIC event subscriber error: {e}")))?
-        .start()
-        .map_err(|e| MlmtuError::QuicConfig(format!("QUIC client start failed: {e}")))?;
+    let max_mtu = config.initial_mtu.max(MAX_QUIC_SWEEP_MTU);
+    let base_mtu = if config.pin_base_mtu {
+        config.initial_mtu
+    } else {
+        MIN_QUIC_INITIAL_MTU
+    };
+
+    // On Linux, `s2n-quic`'s built-in `IoBuilder` sets `IP_PMTUDISC_PROBE`
+    // (DF=1) and respects `initial_mtu` / `base_mtu` natively. On Windows
+    // and macOS, `s2n-quic-platform` clamps MTU to `1228` B, so we use our
+    // safe `MtuPinnedUdpIo` whenever an MTU > 1228 B or pinned sweep is
+    // requested.
+    let use_pinned_udp_io = !cfg!(target_os = "linux")
+        && (config.pin_base_mtu || config.initial_mtu > MIN_QUIC_INITIAL_MTU);
+
+    let client = if use_pinned_udp_io {
+        let io_provider = MtuPinnedUdpIo::new(bind_addr, base_mtu, config.initial_mtu, max_mtu);
+        Client::builder()
+            .with_tls(tls_provider)
+            .map_err(|e| MlmtuError::QuicConfig(format!("QUIC TLS provider error: {e}")))?
+            .with_io(io_provider)
+            .map_err(|e| MlmtuError::QuicConfig(format!("QUIC IO provider error: {e}")))?
+            .with_event(subscriber)
+            .map_err(|e| MlmtuError::QuicConfig(format!("QUIC event subscriber error: {e}")))?
+            .start()
+            .map_err(|e| MlmtuError::QuicConfig(format!("QUIC client start failed: {e}")))?
+    } else {
+        let mut io_builder = IoBuilder::default()
+            .with_receive_address(bind_addr)
+            .map_err(|e| MlmtuError::QuicConfig(format!("UDP bind {bind_addr} failed: {e}")))?
+            .with_max_mtu(max_mtu)
+            .map_err(|e| MlmtuError::QuicConfig(format!("max_mtu failed: {e}")))?
+            .with_initial_mtu(config.initial_mtu)
+            .map_err(|e| MlmtuError::QuicConfig(format!("initial_mtu failed: {e}")))?;
+        if config.pin_base_mtu {
+            io_builder = io_builder
+                .with_base_mtu(config.initial_mtu)
+                .map_err(|e| MlmtuError::QuicConfig(format!("base_mtu failed: {e}")))?;
+        }
+        let io_provider = io_builder
+            .with_gso_disabled()
+            .map_err(|e| MlmtuError::QuicConfig(format!("disabling GSO failed: {e}")))?
+            .build()
+            .map_err(|e| MlmtuError::QuicConfig(format!("QUIC IO build failed: {e}")))?;
+
+        Client::builder()
+            .with_tls(tls_provider)
+            .map_err(|e| MlmtuError::QuicConfig(format!("QUIC TLS provider error: {e}")))?
+            .with_io(io_provider)
+            .map_err(|e| MlmtuError::QuicConfig(format!("QUIC IO provider error: {e}")))?
+            .with_event(subscriber)
+            .map_err(|e| MlmtuError::QuicConfig(format!("QUIC event subscriber error: {e}")))?
+            .start()
+            .map_err(|e| MlmtuError::QuicConfig(format!("QUIC client start failed: {e}")))?
+    };
 
     let connect = Connect::new(config.target_addr).with_server_name(config.target_host.as_str());
     let started = Instant::now();
@@ -513,6 +570,32 @@ fn quic_silent_failure(t: &QuicHandshakeTelemetry) -> bool {
             .is_some_and(FailureKind::is_silent_transport_failure)
 }
 
+/// One pinned-MTU hybrid probe executed during `--quic-sweep`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuicMtuSweepStep {
+    /// Configured IP-layer initial/base MTU in bytes (`1228..=1500`).
+    pub initial_mtu: u16,
+    /// Largest outbound UDP payload observed on the wire for this step.
+    pub max_outbound_datagram_bytes: u16,
+    /// Full QUIC telemetry recorded for this step.
+    pub telemetry: QuicHandshakeTelemetry,
+}
+
+/// Results of an ascending + binary-search QUIC initial MTU ceiling sweep
+/// (`--quic-sweep`, `1228..=1500` B).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuicMtuSweepReport {
+    /// Ordered sequence of MTU sweep probes executed.
+    pub steps: Vec<QuicMtuSweepStep>,
+    /// Largest tested IP-layer MTU that negotiated the hybrid group, if any.
+    pub max_passing_mtu_bytes: Option<u16>,
+    /// Smallest tested IP-layer MTU that failed to negotiate the hybrid
+    /// group, if any.
+    pub min_failing_mtu_bytes: Option<u16>,
+    /// Largest observed outbound UDP payload among passing sweep probes.
+    pub max_passing_udp_payload_bytes: Option<u16>,
+}
+
 /// Configuration for [`run_quic_matrix`].
 #[derive(Debug, Clone)]
 pub struct QuicMatrixConfig {
@@ -528,11 +611,21 @@ pub struct QuicMatrixConfig {
     pub timeout: Duration,
     /// Skip X.509 certificate verification (lab only).
     pub allow_invalid_certs: bool,
+    /// Additional X.509 trust anchors appended to `webpki-roots` when
+    /// `allow_invalid_certs` is `false`.
+    pub extra_root_certs: Vec<CertificateDer<'static>>,
+    /// When `true` and the hybrid QUIC probe succeeds, run an ascending +
+    /// binary-search MTU ceiling sweep across `1228..=1500` B.
+    pub sweep: bool,
 }
 
 /// Results of the three-handshake QUIC / HTTP/3 diagnostic matrix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuicMatrixReport {
+    /// Explicit JSON schema version (`1` since `v0.5.0`; `0` on legacy
+    /// snapshots that omit the field).
+    #[serde(default)]
+    pub schema_version: u32,
     /// `mlmtu` crate version that produced the report.
     pub tool_version: String,
     /// TLS `server_name` used for all probes.
@@ -554,9 +647,14 @@ pub struct QuicMatrixReport {
     pub verdict: QuicVerdict,
     /// Concise explanation citing observed datagrams, Initials, and Retries.
     pub verdict_summary: String,
+    /// Optional ascending + binary-search QUIC initial MTU ceiling sweep
+    /// results (`--quic-sweep`).
+    #[serde(default)]
+    pub mtu_sweep: Option<QuicMtuSweepReport>,
 }
 
-/// Executes the three-probe QUIC matrix sequentially against one endpoint.
+/// Executes the three-probe QUIC matrix sequentially against one endpoint
+/// and optional MTU ceiling sweep (`--quic-sweep`).
 ///
 /// # Errors
 ///
@@ -566,27 +664,120 @@ pub async fn run_quic_matrix(config: QuicMatrixConfig) -> Result<QuicMatrixRepor
     if config.initial_mtu < MIN_QUIC_INITIAL_MTU {
         return Err(MlmtuError::InvalidQuicMtu(config.initial_mtu));
     }
-    let make = |profile| QuicProbeConfig {
+    let make = |profile, initial_mtu, pin_base_mtu| QuicProbeConfig {
         target_host: config.target_host.clone(),
         target_addr: config.target_addr,
         profile,
-        initial_mtu: config.initial_mtu,
+        initial_mtu,
+        pin_base_mtu,
         timeout: config.timeout,
         allow_invalid_certs: config.allow_invalid_certs,
+        extra_root_certs: config.extra_root_certs.clone(),
     };
 
-    let baseline_classic = execute_quic_probe(make(config.group.classic_profile())).await?;
-    let hybrid_pqc = execute_quic_probe(make(config.group.hybrid_profile())).await?;
-    let browser_like_fallback =
-        execute_quic_probe(make(config.group.browser_like_profile())).await?;
+    let baseline_classic = execute_quic_probe(make(
+        config.group.classic_profile(),
+        config.initial_mtu,
+        false,
+    ))
+    .await?;
+    let hybrid_pqc = execute_quic_probe(make(
+        config.group.hybrid_profile(),
+        config.initial_mtu,
+        false,
+    ))
+    .await?;
+    let browser_like_fallback = execute_quic_probe(make(
+        config.group.browser_like_profile(),
+        config.initial_mtu,
+        false,
+    ))
+    .await?;
 
-    Ok(QuicMatrixReport::from_probes(
-        config.target_host,
+    let mut report = QuicMatrixReport::from_probes(
+        config.target_host.clone(),
         config.target_addr.to_string(),
         config.group,
         config.initial_mtu,
         [baseline_classic, hybrid_pqc, browser_like_fallback],
-    ))
+    );
+
+    if config.sweep && report.verdict == QuicVerdict::QuicPqcReady {
+        report.mtu_sweep = Some(run_quic_mtu_sweep(&config, &make).await?);
+    }
+
+    Ok(report)
+}
+
+/// Sweeps ascending QUIC initial MTUs (`1228..=1500` B) with `base_mtu`
+/// pinned and binary-searches any pass->fail ceiling down to a 16-byte
+/// window.
+async fn run_quic_mtu_sweep<F>(
+    config: &QuicMatrixConfig,
+    make: &F,
+) -> Result<QuicMtuSweepReport, MlmtuError>
+where
+    F: Fn(KeyExchangeProfile, u16, bool) -> QuicProbeConfig,
+{
+    let hybrid_profile = config.group.hybrid_profile();
+    let hybrid_name = config.group.hybrid_iana_name();
+    let mut steps = Vec::new();
+    let mut max_passing: Option<u16> = None;
+    let mut min_failing: Option<u16> = None;
+    let mut max_passing_udp: Option<u16> = None;
+
+    for mtu in CANONICAL_QUIC_SWEEP_MTUS {
+        let telemetry = execute_quic_probe(make(hybrid_profile, mtu, true)).await?;
+        let ok = negotiated_quic(&telemetry, hybrid_name);
+        let max_tx = telemetry.max_outbound_datagram_bytes;
+        steps.push(QuicMtuSweepStep {
+            initial_mtu: mtu,
+            max_outbound_datagram_bytes: max_tx,
+            telemetry,
+        });
+        if ok {
+            max_passing = Some(max_passing.map_or(mtu, |p| p.max(mtu)));
+            max_passing_udp = Some(max_passing_udp.map_or(max_tx, |p| p.max(max_tx)));
+        } else {
+            min_failing = Some(min_failing.map_or(mtu, |f| f.min(mtu)));
+            break;
+        }
+    }
+
+    if let (Some(mut pass_lo), Some(mut fail_hi)) = (max_passing, min_failing) {
+        for _ in 0..MAX_QUIC_BINARY_SEARCH_STEPS {
+            if fail_hi.saturating_sub(pass_lo) <= QUIC_SWEEP_TOLERANCE_BYTES {
+                break;
+            }
+            let mid = pass_lo + (fail_hi - pass_lo) / 2;
+            if mid <= pass_lo || mid >= fail_hi {
+                break;
+            }
+            let telemetry = execute_quic_probe(make(hybrid_profile, mid, true)).await?;
+            let ok = negotiated_quic(&telemetry, hybrid_name);
+            let max_tx = telemetry.max_outbound_datagram_bytes;
+            steps.push(QuicMtuSweepStep {
+                initial_mtu: mid,
+                max_outbound_datagram_bytes: max_tx,
+                telemetry,
+            });
+            if ok {
+                max_passing = Some(max_passing.map_or(mid, |p| p.max(mid)));
+                max_passing_udp = Some(max_passing_udp.map_or(max_tx, |p| p.max(max_tx)));
+                pass_lo = mid;
+            } else {
+                min_failing = Some(min_failing.map_or(mid, |f| f.min(mid)));
+                fail_hi = mid;
+            }
+        }
+    }
+
+    Ok(QuicMtuSweepReport {
+        steps,
+        max_passing_mtu_bytes: max_passing,
+        min_failing_mtu_bytes: min_failing,
+        max_passing_udp_payload_bytes: max_passing_udp,
+    })
 }
 
 impl QuicMatrixReport {
@@ -654,6 +845,7 @@ impl QuicMatrixReport {
         };
 
         Self {
+            schema_version: REPORT_SCHEMA_VERSION,
             tool_version: env!("CARGO_PKG_VERSION").to_string(),
             target_host,
             target_addr,
@@ -664,6 +856,7 @@ impl QuicMatrixReport {
             browser_like_fallback,
             verdict,
             verdict_summary,
+            mtu_sweep: None,
         }
     }
 
@@ -712,7 +905,7 @@ impl QuicMatrixReport {
             ]);
         }
 
-        format!(
+        let mut out = format!(
             "mlmtu v{} | QUIC/UDP target {} ({}) | group {} | initial MTU {} B\n{table}\n\
              QUIC Verdict: {}\n{}\n",
             self.tool_version,
@@ -722,7 +915,57 @@ impl QuicMatrixReport {
             self.initial_mtu,
             self.verdict,
             self.verdict_summary
-        )
+        );
+
+        if let Some(sweep) = &self.mtu_sweep {
+            let mut sweep_table = Table::new();
+            sweep_table
+                .load_preset(UTF8_FULL_CONDENSED)
+                .set_content_arrangement(ContentArrangement::Dynamic)
+                .set_width(135)
+                .set_header(vec![
+                    "IP MTU (B)",
+                    "UDP Max TX (B)",
+                    "Status",
+                    "Initials",
+                    "Latency (ms)",
+                    "Failure Kind",
+                ]);
+            for step in &sweep.steps {
+                let t = &step.telemetry;
+                sweep_table.add_row(vec![
+                    step.initial_mtu.to_string(),
+                    step.max_outbound_datagram_bytes.to_string(),
+                    if t.succeeded { "PASS" } else { "FAIL" }.to_string(),
+                    t.initial_packets_sent.to_string(),
+                    format!("{:.2}", t.handshake_duration_us as f64 / 1000.0),
+                    t.failure_kind
+                        .as_ref()
+                        .map_or_else(|| "-".into(), ToString::to_string),
+                ]);
+            }
+            let ceiling = match (
+                sweep.max_passing_mtu_bytes,
+                sweep.min_failing_mtu_bytes,
+                sweep.max_passing_udp_payload_bytes,
+            ) {
+                (Some(pass), Some(fail), Some(udp)) => format!(
+                    "Functional QUIC MTU ceiling: passes at <= {pass} B (UDP payload <= {udp} B), \
+                     fails at >= {fail} B"
+                ),
+                (Some(pass), None, Some(udp)) => format!(
+                    "Functional QUIC MTU ceiling: passes up to {pass} B (UDP payload {udp} B; no \
+                     MTU drops observed)"
+                ),
+                (None, Some(fail), _) => {
+                    format!("All swept QUIC MTUs failed (smallest failing: {fail} B)")
+                }
+                _ => "No QUIC MTU sweep probes executed".to_string(),
+            };
+            out.push_str(&format!("\nQUIC MTU sweep:\n{sweep_table}\n{ceiling}\n"));
+        }
+
+        out
     }
 }
 
@@ -774,6 +1017,8 @@ mod tests {
             initial_mtu: MIN_QUIC_INITIAL_MTU,
             timeout: Duration::from_secs(5),
             allow_invalid_certs: true,
+            extra_root_certs: Vec::new(),
+            sweep: false,
         }
     }
 
@@ -1065,6 +1310,85 @@ mod tests {
             report.baseline_classic
         );
         assert!(report.verdict_summary.contains("QUIC Retry"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quic_mtu_sweep_pinpoints_udp_drop_ceiling_within_16_bytes() -> anyhow::Result<()> {
+        use std::collections::HashMap;
+
+        let upstream = spawn_quic_server(aws_lc_rs::default_provider()).await?;
+
+        // UDP proxy dropping any client datagram whose UDP payload exceeds
+        // 1,320 bytes (equivalent to an IPv4 IP-layer path MTU of 1,348 bytes).
+        const MAX_UDP_PAYLOAD: usize = 1320;
+        let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+        let proxy_addr = front.local_addr()?;
+        tokio::spawn(async move {
+            let mut clients: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, client_addr)) = front.recv_from(&mut buf).await {
+                if n > MAX_UDP_PAYLOAD {
+                    continue;
+                }
+                let back = match clients.get(&client_addr) {
+                    Some(b) => Arc::clone(b),
+                    None => {
+                        let Ok(b) = UdpSocket::bind("127.0.0.1:0").await else {
+                            continue;
+                        };
+                        if b.connect(upstream).await.is_err() {
+                            continue;
+                        }
+                        let b = Arc::new(b);
+                        let back_rx = Arc::clone(&b);
+                        let front_tx = Arc::clone(&front);
+                        tokio::spawn(async move {
+                            let mut sbuf = vec![0u8; 4096];
+                            while let Ok(sn) = back_rx.recv(&mut sbuf).await {
+                                let _ = front_tx.send_to(&sbuf[..sn], client_addr).await;
+                            }
+                        });
+                        clients.insert(client_addr, Arc::clone(&b));
+                        b
+                    }
+                };
+                let _ = back.send(&buf[..n]).await;
+            }
+        });
+
+        let mut cfg = matrix_cfg(proxy_addr, HybridGroup::X25519MlKem768);
+        cfg.timeout = Duration::from_millis(500);
+        cfg.sweep = true;
+        let report = run_quic_matrix(cfg).await?;
+
+        assert_eq!(report.schema_version, REPORT_SCHEMA_VERSION);
+        assert_eq!(report.verdict, QuicVerdict::QuicPqcReady, "{report:?}");
+        let sweep = report
+            .mtu_sweep
+            .as_ref()
+            .expect("expected QUIC MTU sweep report");
+        let (Some(pass), Some(fail)) = (sweep.max_passing_mtu_bytes, sweep.min_failing_mtu_bytes)
+        else {
+            anyhow::bail!("expected both pass and fail MTU bounds, got {sweep:?}");
+        };
+        // IPv4 ceiling for 1,320 B UDP payload = 1,320 + 28 = 1,348 B IP MTU.
+        assert!(pass <= 1348, "pass={pass} exceeded 1348");
+        assert!(fail > 1348, "fail={fail} did not exceed 1348");
+        assert!(
+            fail - pass <= QUIC_SWEEP_TOLERANCE_BYTES,
+            "margin too wide: pass={pass}, fail={fail}"
+        );
+        assert!(
+            sweep
+                .max_passing_udp_payload_bytes
+                .is_some_and(|udp| (1300..=1320).contains(&udp)),
+            "unexpected max passing UDP payload: {:?}",
+            sweep.max_passing_udp_payload_bytes
+        );
+        assert!(report
+            .render_table()
+            .contains("Functional QUIC MTU ceiling:"));
         Ok(())
     }
 }

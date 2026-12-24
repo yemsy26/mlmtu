@@ -54,6 +54,11 @@ pub enum MlmtuError {
     #[error("invalid repeat count: repeat must be at least 1")]
     InvalidRepeatCount,
 
+    /// The configured TLS record fragment size was outside `rustls`'s valid
+    /// range (`32..=16389` bytes, RFC 8446 Section 5.1).
+    #[error("invalid TLS record size: {0} (must be between 32 and 16389 bytes)")]
+    InvalidTlsRecordSize(usize),
+
     /// The configured QUIC initial IP MTU was below the RFC 9000 Section 14.1
     /// minimum of 1,228 bytes (1,200-byte UDP payload + 28-byte IPv4/UDP
     /// headers).

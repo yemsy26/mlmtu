@@ -18,7 +18,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -31,6 +31,13 @@ use crate::MlmtuError;
 
 /// Sentinel stored in `AtomicU64` before the first server byte is observed.
 const UNSET_U64: u64 = u64::MAX;
+
+/// RFC 8446 Section 4.1.3 & 4.1.4 `HelloRetryRequest` special `random` value
+/// (`SHA-256("HelloRetryRequest")`).
+const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+];
 
 /// Snapshot of transport-level I/O counters recorded by a [`FragmentedStream`].
 ///
@@ -47,14 +54,24 @@ pub struct StreamMetrics {
     /// Number of underlying read calls that completed successfully
     /// (`Poll::Ready(Ok(()))`), including zero-byte end-of-stream reads.
     pub read_syscalls: u64,
-    /// Total wire length (`5 + record_length`) of the initial outbound TLS
-    /// `Handshake` record carrying a `ClientHello` (RFC 8446, Sections 4.1.2
-    /// and 5.1), or `None` if no such header was observed on outbound writes.
+    /// Total wire length across all initial outbound TLS `Handshake`
+    /// records carrying the `ClientHello` (RFC 8446, Sections 4.1.2 and
+    /// 5.1), or `None` if no `ClientHello` header was observed.
     pub client_hello_record_bytes: Option<u64>,
+    /// Number of outbound TLS `Handshake` (`0x16`) records used to transmit
+    /// the initial `ClientHello` flight (`1` by default, `> 1` when TLS
+    /// record fragmentation via `max_fragment_size` is enabled).
+    #[serde(default)]
+    pub client_hello_records: Option<u64>,
     /// Total wire length (`5 + record_length`) of the initial inbound TLS
-    /// `Handshake` record carrying a `ServerHello` (RFC 8446, Sections 4.1.3
-    /// and 5.1), or `None` if no such header was observed on inbound reads.
+    /// `Handshake` record carrying a `ServerHello` or `HelloRetryRequest`
+    /// (RFC 8446, Sections 4.1.3, 4.1.4 and 5.1), or `None` if none arrived.
     pub server_hello_record_bytes: Option<u64>,
+    /// `true` if the initial inbound `ServerHello` record carried the
+    /// RFC 8446 Section 4.1.4 `HelloRetryRequest` sentinel `random` value,
+    /// indicating an extra round-trip before key exchange completed.
+    #[serde(default)]
+    pub hello_retry_request: bool,
     /// Elapsed microseconds from the first non-empty outbound write to the
     /// first non-empty inbound read (server time-to-first-byte), or `None`
     /// if no outbound write followed by an inbound read occurred.
@@ -73,11 +90,16 @@ struct SharedCounters {
     /// See [`StreamMetrics::read_syscalls`].
     read_syscalls: AtomicU64,
     /// `0` until a TLS `ClientHello` record header is observed; otherwise
-    /// `5 + record_length`.
+    /// total wire bytes across all initial `ClientHello` records.
     client_hello_record_bytes: AtomicU64,
-    /// `0` until a TLS `ServerHello` record header is observed; otherwise
-    /// `5 + record_length`.
+    /// `0` until a TLS `ClientHello` record header is observed; otherwise
+    /// count of initial `0x16` records.
+    client_hello_records: AtomicU64,
+    /// `0` until a TLS `ServerHello` / HRR record header is observed;
+    /// otherwise `5 + record_length`.
     server_hello_record_bytes: AtomicU64,
+    /// `true` once the RFC 8446 Section 4.1.4 HRR `random` is matched.
+    hello_retry_request: AtomicBool,
     /// `UNSET_U64` until the first server byte is read after a client write.
     time_to_first_server_byte_us: AtomicU64,
 }
@@ -90,7 +112,9 @@ impl Default for SharedCounters {
             write_syscalls: AtomicU64::new(0),
             read_syscalls: AtomicU64::new(0),
             client_hello_record_bytes: AtomicU64::new(0),
+            client_hello_records: AtomicU64::new(0),
             server_hello_record_bytes: AtomicU64::new(0),
+            hello_retry_request: AtomicBool::new(false),
             time_to_first_server_byte_us: AtomicU64::new(UNSET_U64),
         }
     }
@@ -124,6 +148,7 @@ impl MetricsHandle {
     /// atomic transaction, which is irrelevant once the stream is idle.
     pub fn snapshot(&self) -> StreamMetrics {
         let ch = self.0.client_hello_record_bytes.load(Ordering::Relaxed);
+        let ch_recs = self.0.client_hello_records.load(Ordering::Relaxed);
         let sh = self.0.server_hello_record_bytes.load(Ordering::Relaxed);
         let ttfb = self.0.time_to_first_server_byte_us.load(Ordering::Relaxed);
         StreamMetrics {
@@ -132,8 +157,90 @@ impl MetricsHandle {
             write_syscalls: self.0.write_syscalls.load(Ordering::Relaxed),
             read_syscalls: self.0.read_syscalls.load(Ordering::Relaxed),
             client_hello_record_bytes: (ch > 0).then_some(ch),
+            client_hello_records: (ch_recs > 0).then_some(ch_recs),
             server_hello_record_bytes: (sh > 0).then_some(sh),
+            hello_retry_request: self.0.hello_retry_request.load(Ordering::Relaxed),
             time_to_first_server_byte_us: (ttfb != UNSET_U64).then_some(ttfb),
+        }
+    }
+}
+
+/// Passive byte-stream scanner for initial outbound TLS `ClientHello`
+/// records (supports both single-record and multi-record TLS fragmentation).
+#[derive(Debug, Default)]
+struct OutboundClientHelloScanner {
+    header_buf: [u8; 6],
+    header_len: usize,
+    skip_remaining: usize,
+    records_seen: u64,
+    done: bool,
+}
+
+impl OutboundClientHelloScanner {
+    fn feed(&mut self, mut data: &[u8], counters: &SharedCounters) {
+        while !self.done && !data.is_empty() {
+            if self.skip_remaining > 0 {
+                let skip = data.len().min(self.skip_remaining);
+                self.skip_remaining -= skip;
+                data = data.get(skip..).unwrap_or(&[]);
+                continue;
+            }
+
+            let needed: usize = if self.records_seen == 0 { 6 } else { 5 };
+            let remaining = needed.saturating_sub(self.header_len);
+            let take = data.len().min(remaining);
+            if let (Some(src), Some(dst)) = (
+                data.get(..take),
+                self.header_buf
+                    .get_mut(self.header_len..self.header_len + take),
+            ) {
+                dst.copy_from_slice(src);
+                self.header_len += take;
+                data = data.get(take..).unwrap_or(&[]);
+            } else {
+                self.done = true;
+                return;
+            }
+
+            if self.header_len < needed {
+                return;
+            }
+
+            let is_handshake_record = self.header_buf[0] == 0x16
+                && self.header_buf[1] == 0x03
+                && self.header_buf[2] <= 0x03;
+
+            if self.records_seen == 0 {
+                if is_handshake_record && self.header_buf[5] == 0x01 {
+                    let frag_len =
+                        usize::from(u16::from_be_bytes([self.header_buf[3], self.header_buf[4]]));
+                    self.records_seen = 1;
+                    counters.client_hello_records.store(1, Ordering::Relaxed);
+                    counters
+                        .client_hello_record_bytes
+                        .store(5_u64.saturating_add(to_u64(frag_len)), Ordering::Relaxed);
+                    // Byte 5 was already the first byte of the fragment payload.
+                    self.skip_remaining = frag_len.saturating_sub(1);
+                    self.header_len = 0;
+                } else {
+                    self.done = true;
+                }
+            } else if is_handshake_record {
+                let frag_len =
+                    usize::from(u16::from_be_bytes([self.header_buf[3], self.header_buf[4]]));
+                self.records_seen = self.records_seen.saturating_add(1);
+                counters
+                    .client_hello_records
+                    .store(self.records_seen, Ordering::Relaxed);
+                saturating_add(
+                    &counters.client_hello_record_bytes,
+                    5_u64.saturating_add(to_u64(frag_len)),
+                );
+                self.skip_remaining = frag_len;
+                self.header_len = 0;
+            } else {
+                self.done = true;
+            }
         }
     }
 }
@@ -161,16 +268,16 @@ pub struct FragmentedStream<S> {
     pending_delay: Option<Pin<Box<Sleep>>>,
     /// Accumulated I/O counters, shared with every [`MetricsHandle`].
     counters: Arc<SharedCounters>,
-    /// First 6 outbound bytes observed, used to parse an initial TLS
-    /// `ClientHello` record header even when writes are segmented below 6 B.
-    outbound_prefix: [u8; 6],
-    /// Number of valid bytes stored in `outbound_prefix` (`0..=6`).
-    outbound_prefix_len: usize,
-    /// First 6 inbound bytes observed, used to parse an initial TLS
-    /// `ServerHello` record header (RFC 8446, Sections 4.1.3 & 5.1).
-    inbound_prefix: [u8; 6],
-    /// Number of valid bytes stored in `inbound_prefix` (`0..=6`).
+    /// Passive scanner for initial outbound TLS `ClientHello` record(s).
+    outbound_ch: OutboundClientHelloScanner,
+    /// First 43 inbound bytes observed, used to parse an initial TLS
+    /// `ServerHello` / `HelloRetryRequest` header + 32-byte `random`
+    /// (RFC 8446, Sections 4.1.3, 4.1.4 & 5.1).
+    inbound_prefix: [u8; 43],
+    /// Number of valid bytes stored in `inbound_prefix` (`0..=43`).
     inbound_prefix_len: usize,
+    /// Whether `server_hello_record_bytes` was already checked at 6 bytes.
+    server_hello_checked: bool,
     /// Timestamp of the first non-empty outbound write.
     first_write_at: Option<Instant>,
     /// Whether `time_to_first_server_byte_us` has already been latched.
@@ -201,10 +308,10 @@ where
             inter_chunk_delay,
             pending_delay: None,
             counters: Arc::new(SharedCounters::default()),
-            outbound_prefix: [0; 6],
-            outbound_prefix_len: 0,
-            inbound_prefix: [0; 6],
+            outbound_ch: OutboundClientHelloScanner::default(),
+            inbound_prefix: [0; 43],
             inbound_prefix_len: 0,
+            server_hello_checked: false,
             first_write_at: None,
             first_read_recorded: false,
         })
@@ -269,32 +376,15 @@ fn to_u64(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
-/// Parses a 6-byte TLS record + handshake type prefix for `expected_hs_type`.
-///
-/// Per RFC 8446 Sections 4.1.2, 4.1.3, and 5.1, an initial handshake record
-/// starts with:
-/// - `0x16` (`ContentType::Handshake`)
-/// - `0x03`, `0x00..=0x03` (`legacy_record_version`)
-/// - 2-byte big-endian `length` (`<= 16,384` bytes)
-/// - `expected_hs_type` (`0x01` = `ClientHello`, `0x02` = `ServerHello`)
-fn parse_tls_handshake_record_bytes(prefix: &[u8; 6], expected_hs_type: u8) -> Option<u64> {
-    if prefix[0] == 0x16 && prefix[1] == 0x03 && prefix[2] <= 0x03 && prefix[5] == expected_hs_type
-    {
-        let fragment_len = u64::from(u16::from_be_bytes([prefix[3], prefix[4]]));
-        Some(5 + fragment_len)
-    } else {
-        None
-    }
-}
-
-/// Appends bytes from `data` into a 6-byte prefix buffer and stores the
-/// parsed TLS record wire length into `slot` once all 6 bytes arrive.
-fn observe_tls_header(
-    prefix: &mut [u8; 6],
+/// Appends inbound bytes into `prefix` (up to 43 bytes) to record the
+/// initial `ServerHello` / `HelloRetryRequest` TLS record length at byte 6
+/// and check the RFC 8446 Section 4.1.4 HRR sentinel `random` at byte 43.
+fn observe_inbound_server_hello(
+    prefix: &mut [u8; 43],
     prefix_len: &mut usize,
+    server_hello_checked: &mut bool,
     data: &[u8],
-    expected_hs_type: u8,
-    slot: &AtomicU64,
+    counters: &SharedCounters,
 ) {
     if *prefix_len >= prefix.len() || data.is_empty() {
         return;
@@ -307,9 +397,27 @@ fn observe_tls_header(
     ) {
         dst.copy_from_slice(src);
         *prefix_len += take;
-        if *prefix_len == prefix.len() {
-            if let Some(record_bytes) = parse_tls_handshake_record_bytes(prefix, expected_hs_type) {
-                slot.store(record_bytes, Ordering::Relaxed);
+    }
+
+    if !*server_hello_checked && *prefix_len >= 6 {
+        *server_hello_checked = true;
+        if prefix[0] == 0x16 && prefix[1] == 0x03 && prefix[2] <= 0x03 && prefix[5] == 0x02 {
+            let fragment_len = u64::from(u16::from_be_bytes([prefix[3], prefix[4]]));
+            counters
+                .server_hello_record_bytes
+                .store(5 + fragment_len, Ordering::Relaxed);
+        }
+    }
+
+    if *prefix_len == prefix.len()
+        && prefix[0] == 0x16
+        && prefix[1] == 0x03
+        && prefix[2] <= 0x03
+        && prefix[5] == 0x02
+    {
+        if let Some(random) = prefix.get(11..43) {
+            if random == HELLO_RETRY_REQUEST_RANDOM {
+                counters.hello_retry_request.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -353,14 +461,10 @@ where
                     }
                     saturating_add(&this.counters.write_syscalls, 1);
                     saturating_add(&this.counters.bytes_written, to_u64(written));
-                    if let Some(written_bytes) = chunk.get(..written) {
-                        observe_tls_header(
-                            &mut this.outbound_prefix,
-                            &mut this.outbound_prefix_len,
-                            written_bytes,
-                            0x01,
-                            &this.counters.client_hello_record_bytes,
-                        );
+                    if !this.first_read_recorded {
+                        if let Some(written_bytes) = chunk.get(..written) {
+                            this.outbound_ch.feed(written_bytes, &this.counters);
+                        }
                     }
                     if let Some(d) = this.inter_chunk_delay {
                         this.pending_delay = Some(Box::pin(tokio::time::sleep(d)));
@@ -415,12 +519,12 @@ where
                         }
                     }
                     if let Some(new_bytes) = filled.get(before..) {
-                        observe_tls_header(
+                        observe_inbound_server_hello(
                             &mut this.inbound_prefix,
                             &mut this.inbound_prefix_len,
+                            &mut this.server_hello_checked,
                             new_bytes,
-                            0x02,
-                            &this.counters.server_hello_record_bytes,
+                            &this.counters,
                         );
                     }
                 }
@@ -628,11 +732,58 @@ mod tests {
 
         let m = stream.metrics();
         assert_eq!(m.server_hello_record_bytes, Some(5 + 0x04BA));
+        assert!(!m.hello_retry_request);
         assert!(
             m.time_to_first_server_byte_us.is_some_and(|us| us >= 5_000),
             "ttfb = {:?}",
             m.time_to_first_server_byte_us
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn detects_rfc8446_hello_retry_request_magic_random() -> anyhow::Result<()> {
+        let (client, mut server) = duplex(4096);
+        let mut stream = FragmentedStream::new(client, 64, None)?;
+
+        let responder = tokio::spawn(async move {
+            let mut req = [0u8; 4];
+            server.read_exact(&mut req).await?;
+            // TLS record header (5 B) + Handshake header (4 B, type 0x02) +
+            // legacy_version (2 B) + 32-byte RFC 8446 §4.1.4 HRR random.
+            let mut hrr = vec![
+                0x16, 0x03, 0x03, 0x00, 0x26, 0x02, 0x00, 0x00, 0x22, 0x03, 0x03,
+            ];
+            hrr.extend_from_slice(&HELLO_RETRY_REQUEST_RANDOM);
+            server.write_all(&hrr).await?;
+            server.shutdown().await?;
+            Ok::<(), io::Error>(())
+        });
+
+        stream.write_all(b"ping").await?;
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await?;
+        responder.await??;
+
+        let m = stream.metrics();
+        assert!(m.hello_retry_request);
+        assert_eq!(m.server_hello_record_bytes, Some(5 + 0x26));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn counts_multi_record_client_hello_headers() -> anyhow::Result<()> {
+        // Two consecutive 0x16 TLS records carrying a fragmented ClientHello:
+        // record 1: 5 + 10 bytes, record 2: 5 + 8 bytes.
+        let mut flight = vec![0x16, 0x03, 0x01, 0x00, 0x0A, 0x01];
+        flight.extend_from_slice(&[0x11; 9]);
+        flight.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 0x08]);
+        flight.extend_from_slice(&[0x22; 8]);
+
+        let (received, m) = roundtrip(&flight, 3, None).await?;
+        assert_eq!(received, flight);
+        assert_eq!(m.client_hello_records, Some(2));
+        assert_eq!(m.client_hello_record_bytes, Some((5 + 10) + (5 + 8)));
         Ok(())
     }
 }

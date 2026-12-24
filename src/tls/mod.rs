@@ -10,5 +10,5 @@ pub mod probe;
 
 pub use probe::{
     execute_tls_probe, FailureKind, HandshakeTelemetry, HybridGroup, KeyExchangeProfile,
-    NoCertVerification, ProbeConfig,
+    NoCertVerification, ProbeConfig, MAX_TLS_RECORD_SIZE, MIN_TLS_RECORD_SIZE,
 };

@@ -193,8 +193,28 @@ fn extract_records(snapshot: &AuditSnapshot) -> BTreeMap<(String, String), Norma
             );
         }
         AuditSnapshot::Batch(b) => {
+            let mut host_port_counts: BTreeMap<(&str, u16), usize> = BTreeMap::new();
             for e in &b.entries {
-                let key_host = format!("{}:{}", e.target_host, e.port);
+                *host_port_counts
+                    .entry((e.target_host.as_str(), e.port))
+                    .or_insert(0) += 1;
+            }
+            for e in &b.entries {
+                let duplicate = host_port_counts
+                    .get(&(e.target_host.as_str(), e.port))
+                    .copied()
+                    .unwrap_or(0)
+                    > 1;
+                let key_host = if duplicate {
+                    format!(
+                        "{}:{} ({})",
+                        e.target_host,
+                        e.port,
+                        e.target_addr.as_deref().unwrap_or("unresolved")
+                    )
+                } else {
+                    format!("{}:{}", e.target_host, e.port)
+                };
                 if let Some(tcp) = &e.tcp {
                     map.insert(
                         (key_host.clone(), "tcp".into()),
@@ -398,8 +418,12 @@ mod tests {
             handshake_duration_us: 1000,
             bytes_sent: 1500,
             client_hello_bytes: Some(1420),
+            client_hello_records: Some(1),
             bytes_received: 2800,
             server_hello_bytes: Some(1210),
+            hello_retry_request: false,
+            server_cert_chain_len: None,
+            server_cert_chain_bytes: None,
             write_syscalls: 3,
             read_syscalls: 2,
             time_to_first_server_byte_us: Some(500),
@@ -541,6 +565,54 @@ mod tests {
         assert_eq!(
             DiagnosticVerdict::PqcReadyAndFragmentResilient.health_rank(),
             4
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn diff_disambiguates_multi_ip_batch_entries() -> anyhow::Result<()> {
+        use crate::batch::{BatchEntry, BatchReport, ProtoMode};
+        use crate::tls::HybridGroup;
+
+        let mk_entry = |addr: &str, ok: bool, blocked: bool| BatchEntry {
+            target_host: "vip.example.com".into(),
+            port: 443,
+            target_addr: Some(addr.into()),
+            tcp: Some(dummy_tcp("vip.example.com", ok, blocked, None)),
+            quic: None,
+            error: None,
+        };
+        let before = BatchReport {
+            tool_version: "0.4.0".into(),
+            proto: ProtoMode::Tcp,
+            hybrid_group: HybridGroup::X25519MlKem768,
+            concurrency: 2,
+            total_targets: 2,
+            entries: vec![
+                mk_entry("198.51.100.1:443", true, false),
+                mk_entry("198.51.100.2:443", true, false),
+            ],
+        };
+        let after = BatchReport {
+            entries: vec![
+                mk_entry("198.51.100.1:443", true, false),
+                mk_entry("198.51.100.2:443", false, true),
+            ],
+            ..before.clone()
+        };
+
+        let b_snap = parse_snapshot_json(&serde_json::to_string(&before)?)?;
+        let a_snap = parse_snapshot_json(&serde_json::to_string(&after)?)?;
+        let diff = diff_snapshots("before.json".into(), &b_snap, "after.json".into(), &a_snap);
+        assert_eq!(diff.changes.len(), 2);
+        assert_eq!(diff.regressions, 1);
+        assert_eq!(diff.unchanged, 1);
+        assert_eq!(diff.exit_code(), 2);
+        assert!(
+            diff.changes
+                .iter()
+                .any(|c| c.target.contains("198.51.100.2:443")
+                    && c.status == ChangeStatus::Regression)
         );
         Ok(())
     }

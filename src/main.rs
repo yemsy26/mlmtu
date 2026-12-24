@@ -18,6 +18,7 @@
     )
 )]
 
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -25,15 +26,17 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand, ValueEnum};
 
-use mlmtu::batch::{parse_target_list, run_batch_audit, BatchConfig, ProtoMode};
+use mlmtu::batch::{
+    parse_target_list, run_batch_audit, run_multi_ip_audit, BatchConfig, ProtoMode,
+};
 use mlmtu::diff::{diff_snapshots, parse_snapshot_json};
-use mlmtu::net::{resolve_target, IpFamily};
+use mlmtu::net::{resolve_all_targets, resolve_target, IpFamily};
 use mlmtu::quic::{run_quic_matrix, QuicMatrixConfig, MIN_QUIC_INITIAL_MTU};
 use mlmtu::report::sarif::{
     sarif_from_batch, sarif_from_diff, sarif_from_dual, sarif_from_quic, sarif_from_tcp,
 };
 use mlmtu::report::{run_probe_matrix, DualProtoReport, ProbeMatrixConfig};
-use mlmtu::tls::HybridGroup;
+use mlmtu::tls::{HybridGroup, MAX_TLS_RECORD_SIZE, MIN_TLS_RECORD_SIZE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ProtoArg {
@@ -140,9 +143,33 @@ struct Cli {
     #[arg(short = '6', long = "ipv6", conflicts_with = "ipv4")]
     ipv6: bool,
 
+    /// Audit every A/AAAA IP address returned by DNS for `--target` and
+    /// flag per-IP verdict asymmetries.
+    #[arg(
+        long = "all-ips",
+        default_value_t = false,
+        conflicts_with_all = ["file", "connect_to"]
+    )]
+    all_ips: bool,
+
+    /// Connect directly to this IP address while preserving `--target` as
+    /// the TLS SNI and X.509 certificate validation hostname.
+    #[arg(
+        long = "connect-to",
+        value_name = "IP",
+        conflicts_with_all = ["file", "all_ips"]
+    )]
+    connect_to: Option<IpAddr>,
+
     /// Maximum TCP write chunk size in bytes for the segmented hybrid probe.
     #[arg(long = "mtu-chunk", value_name = "BYTES", default_value_t = 512)]
     mtu_chunk: usize,
+
+    /// Cap TLS 1.3 handshake record size (`32..=16389` B, RFC 8446 §5.1)
+    /// on segmented TCP probes via `rustls::ClientConfig::max_fragment_size`,
+    /// splitting `ClientHello` across multiple `0x16` TLS records.
+    #[arg(long = "tls-record-size", value_name = "BYTES")]
+    tls_record_size: Option<usize>,
 
     /// Initial IP-layer MTU in bytes for QUIC probes (>= 1228, RFC 9000 §14.1).
     #[arg(long = "quic-initial-mtu", value_name = "BYTES", default_value_t = MIN_QUIC_INITIAL_MTU)]
@@ -259,6 +286,13 @@ async fn run(args: Cli) -> anyhow::Result<u8> {
     if args.mtu_chunk == 0 && !matches!(proto, ProtoMode::Quic) {
         return Err(mlmtu::MlmtuError::InvalidChunkSize.into());
     }
+    if let Some(record_size) = args.tls_record_size {
+        if !matches!(proto, ProtoMode::Quic)
+            && !(MIN_TLS_RECORD_SIZE..=MAX_TLS_RECORD_SIZE).contains(&record_size)
+        {
+            return Err(mlmtu::MlmtuError::InvalidTlsRecordSize(record_size).into());
+        }
+    }
     if args.repeat == 0 {
         return Err(mlmtu::MlmtuError::InvalidRepeatCount.into());
     }
@@ -285,6 +319,7 @@ async fn run(args: Cli) -> anyhow::Result<u8> {
             family,
             group,
             mtu_chunk_size: args.mtu_chunk,
+            max_tls_record_size: args.tls_record_size,
             quic_initial_mtu: args.quic_initial_mtu,
             inter_chunk_delay: args.delay_ms.map(Duration::from_millis),
             timeout,
@@ -308,8 +343,52 @@ async fn run(args: Cli) -> anyhow::Result<u8> {
         bail!("either --target <HOST>, --file <PATH>, or subcommand `diff` is required");
     };
 
-    // Resolve once so every matrix probe hits the exact same backend IP.
-    let resolved = resolve_target(&target, args.port, family, timeout).await?;
+    if args.all_ips {
+        if args.concurrency == 0 {
+            return Err(mlmtu::MlmtuError::InvalidConcurrency.into());
+        }
+        let addrs = resolve_all_targets(&target, args.port, family, timeout).await?;
+        let report = run_multi_ip_audit(
+            target,
+            addrs,
+            BatchConfig {
+                targets: vec![],
+                proto,
+                family,
+                group,
+                mtu_chunk_size: args.mtu_chunk,
+                max_tls_record_size: args.tls_record_size,
+                quic_initial_mtu: args.quic_initial_mtu,
+                inter_chunk_delay: args.delay_ms.map(Duration::from_millis),
+                timeout,
+                allow_invalid_certs: args.insecure,
+                repeat: args.repeat,
+                sweep: args.sweep,
+                concurrency: args.concurrency,
+            },
+        )
+        .await
+        .context("failed to execute multi-IP audit")?;
+
+        match format {
+            OutputFormat::Table => print!("{}", report.render_table()),
+            OutputFormat::Json => print_json(&report)?,
+            OutputFormat::Sarif => print_json(&sarif_from_batch(&report))?,
+        }
+        return Ok(report.exit_code());
+    }
+
+    // Resolve once (or connect directly to `--connect-to`) so every matrix
+    // probe hits the exact same backend IP while preserving `--target` as SNI.
+    let resolved = if let Some(ip) = args.connect_to {
+        let addr = SocketAddr::new(ip, args.port);
+        if !family.matches(&addr) {
+            bail!("--connect-to {ip} does not match requested IP family ({family})");
+        }
+        addr
+    } else {
+        resolve_target(&target, args.port, family, timeout).await?
+    };
 
     match proto {
         ProtoMode::Tcp => {
@@ -318,6 +397,7 @@ async fn run(args: Cli) -> anyhow::Result<u8> {
                 target_addr: resolved.to_string(),
                 group,
                 mtu_chunk_size: args.mtu_chunk,
+                max_tls_record_size: args.tls_record_size,
                 inter_chunk_delay: args.delay_ms.map(Duration::from_millis),
                 timeout,
                 allow_invalid_certs: args.insecure,
@@ -359,6 +439,7 @@ async fn run(args: Cli) -> anyhow::Result<u8> {
                 target_addr: resolved.to_string(),
                 group,
                 mtu_chunk_size: args.mtu_chunk,
+                max_tls_record_size: args.tls_record_size,
                 inter_chunk_delay: args.delay_ms.map(Duration::from_millis),
                 timeout,
                 allow_invalid_certs: args.insecure,
@@ -421,6 +502,9 @@ mod tests {
         assert_eq!(cli.group, GroupArg::X25519MlKem768);
         assert_eq!(cli.ip_family(), IpFamily::Any);
         assert_eq!(cli.mtu_chunk, 512);
+        assert_eq!(cli.tls_record_size, None);
+        assert!(!cli.all_ips);
+        assert_eq!(cli.connect_to, None);
         assert_eq!(cli.quic_initial_mtu, MIN_QUIC_INITIAL_MTU);
         assert_eq!(cli.delay_ms, None);
         assert_eq!(cli.timeout_ms, 5000);
@@ -475,6 +559,34 @@ mod tests {
             "--format",
             "sarif",
             "--json"
+        ])
+        .is_err());
+
+        let connect_cli = Cli::parse_from([
+            "mlmtu",
+            "--target",
+            "localhost",
+            "--connect-to",
+            "127.0.0.1",
+            "--tls-record-size",
+            "512",
+        ]);
+        assert_eq!(
+            connect_cli.connect_to,
+            Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        );
+        assert_eq!(connect_cli.tls_record_size, Some(512));
+
+        let all_ips_cli = Cli::parse_from(["mlmtu", "--target", "example.com", "--all-ips"]);
+        assert!(all_ips_cli.all_ips);
+
+        assert!(Cli::try_parse_from([
+            "mlmtu",
+            "--target",
+            "example.com",
+            "--all-ips",
+            "--connect-to",
+            "127.0.0.1"
         ])
         .is_err());
     }

@@ -2,6 +2,24 @@
 
 All notable changes to `mlmtu` are documented in this file.
 
+## [0.4.0] - 2026-12-24
+
+### Added
+- **Multi-IP / fleet VIP auditing (`--all-ips`):** Resolves every unique `A`/`AAAA` address via `resolve_all_targets`, audits all VIPs with bounded concurrency (`run_multi_ip_audit`), flags per-IP verdict asymmetries (`BatchReport::has_ip_asymmetry()`), disambiguates multi-IP entries in `mlmtu diff`, and surfaces exit code `2`/`1` if any VIP degrades or fails.
+- **Direct IP connect with SNI preservation (`--connect-to <IP>`):** Connects directly to a specific IP/VIP while keeping `--target <HOST>` as TLS `server_name` (SNI) and X.509 certificate hostname—ideal for auditing individual load balancers, staging origins, or CDN POPs behind round-robin DNS.
+- **TLS 1.3 record-level fragmentation (`--tls-record-size <BYTES>`):** Verified against `rustls 0.23.49` (`ClientConfig::max_fragment_size`, `32..=16389` B, RFC 8446 §5.1) to genuinely split the initial `ClientHello` across multiple `0x16 0x03 ...` TLS records. `FragmentedStream` passively counts outbound `ClientHello` records (`client_hello_records`) and sums total wire bytes across the initial multi-record flight.
+- **Passive `HelloRetryRequest` detection (RFC 8446 §4.1.4):** `FragmentedStream` inspects the first 43 inbound bytes for the RFC 8446 §4.1.4 SHA-256("HelloRetryRequest") magic `random`, populating `HandshakeTelemetry::hello_retry_request` without any active probing overhead.
+- **Server certificate chain metrics:** Captures `server_cert_chain_len` and exact `server_cert_chain_bytes` (DER sum) from `rustls::Connection::peer_certificates()` and renders them in the report table.
+- **QUIC PTO retransmission counter (`pto_retransmissions`) & adversarial local tests:** Tracks RFC 9002 §6.2 `TransmissionMode::LossRecoveryProbing` probes alongside RFC 9002 §6.1 `packets_lost`. Added deterministic local UDP adversarial tests covering permanent 2nd-Initial drop (`QuicHybridBlockedOrDropped`, exit `2`), transient 2nd-Initial drop (`packets_lost >= 1`), and real `s2n-quic` `Retry` packet handling (`retry_received == true`).
+- **CI gates:** Added `cargo tree -e all --target all -i ring` zero-`ring` verification gate, `docker build` + `docker run --rm mlmtu:ci --version` verification, and composite `action.yml` smoke test in `.github/workflows/ci.yml`.
+- **Expanded test suite (65 tests):** Added unit, integration, and CLI E2E tests for `--all-ips` asymmetry, `--connect-to` SNI verification, `--tls-record-size` multi-record splitting, HRR magic & real `rustls` HRR, 3-cert `rcgen` chain sizing, multi-IP `diff`, and adversarial QUIC UDP/Retry flows.
+
+### Changed
+- `HandshakeTelemetry` adds `client_hello_records`, `hello_retry_request`, `server_cert_chain_len`, and `server_cert_chain_bytes` (all with `#[serde(default)]` for backwards-compatible JSON diffing against `v0.2.0`/`v0.3.0` reports).
+- `QuicHandshakeTelemetry` adds `pto_retransmissions` (`#[serde(default)]`) and renders `Lost/PTO` in the QUIC table.
+- `ProbeMatrixConfig`, `ProbeMatrixReport`, and `BatchConfig` add `max_tls_record_size: Option<usize>`.
+- Fixed `action.yml` `version: source` binary copy to copy `mlmtu` / `mlmtu.exe` explicitly instead of matching `mlmtu.d`.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added

@@ -15,9 +15,9 @@ Hybrid post-quantum key agreement (`X25519MLKEM768`, IANA `0x11EC`; `secp256r1ML
 
 `mlmtu` separates server-side PQC capability from middlebox/MTU interference using deterministic probe matrices against a single resolved IP:
 
-- **TCP matrix (4 probes):** Classic baseline (`X25519`/`P-256`/`P-384`), Hybrid PQC unsegmented, Hybrid PQC segmented (`--mtu-chunk`), and Browser-style `[hybrid, classic]` fallback.
-- **QUIC matrix (`--proto quic` or `both`, 3 probes):** Classic QUIC, Hybrid PQC QUIC, and Browser-style QUIC over UDP with configurable `--quic-initial-mtu`, capturing UDP datagram counts, Initial packet splits, QUIC `Retry` packets, packet loss, and negotiated key exchange group.
-- **At scale & CI/CD:** Concurrent batch scanning (`--file` + `--concurrency`), historical regression diffing (`mlmtu diff <before.json> <after.json>`), `--repeat` consensus, `--sweep` binary-search threshold finder, and **SARIF 2.1.0** (`--format sarif`) for GitHub Code Scanning.
+- **TCP matrix (4 probes):** Classic baseline (`X25519`/`P-256`/`P-384`), Hybrid PQC unsegmented, Hybrid PQC segmented (`--mtu-chunk` and optional TLS record splitting via `--tls-record-size`), and Browser-style `[hybrid, classic]` fallback—plus passive `HelloRetryRequest` detection (RFC 8446 §4.1.4) and server certificate chain DER sizing.
+- **QUIC matrix (`--proto quic` or `both`, 3 probes):** Classic QUIC, Hybrid PQC QUIC, and Browser-style QUIC over UDP with configurable `--quic-initial-mtu`, capturing UDP datagram counts, Initial packet splits, QUIC `Retry` packets, RFC 9002 packet loss & PTO retransmissions, and negotiated key exchange group.
+- **Fleet coverage & CI/CD:** Multi-IP VIP auditing (`--all-ips` with per-IP asymmetry detection), direct VIP pinning with SNI preserved (`--connect-to <IP>`), concurrent batch scanning (`--file` + `--concurrency`), historical regression diffing (`mlmtu diff <before.json> <after.json>`), `--repeat` consensus, `--sweep` binary-search threshold finder, and **SARIF 2.1.0** (`--format sarif`) for GitHub Code Scanning.
 
 ## Example Output
 
@@ -73,7 +73,7 @@ docker run --rm mlmtu --target cloudflare.com --proto both
 
 ```yaml
 - name: Audit PQC TLS & QUIC resilience
-  uses: yemsy26/mlmtu@v0.3.0
+  uses: yemsy26/mlmtu@v0.4.0
   with:
     target: api.example.com
     proto: both
@@ -88,9 +88,18 @@ docker run --rm mlmtu --target cloudflare.com --proto both
     sarif_file: mlmtu.sarif
 ```
 
-### Batch Scanning & Regression Diffing
+### Fleet Auditing, TLS Record Splitting & Regression Diffing
 
 ```bash
+# Audit every A/AAAA VIP behind a hostname and flag asymmetric backends
+mlmtu --target cloudflare.com --all-ips --concurrency 4
+
+# Audit one specific VIP/origin IP while keeping real SNI & X.509 validation
+mlmtu --target api.example.com --connect-to 198.51.100.10
+
+# Split the hybrid ClientHello across multiple 0x16 TLS records (RFC 8446 §5.1)
+mlmtu --target cloudflare.com --tls-record-size 512 --mtu-chunk 16384
+
 # Audit a list of targets concurrently (supports host, host:port, [ipv6]:port, # comments)
 mlmtu --file targets.txt --concurrency 8 --proto both --format json > today.json
 
@@ -109,7 +118,10 @@ mlmtu diff baseline.json today.json --format sarif > regressions.sarif
 | `--group <GROUP>` | `x25519mlkem768` | Hybrid PQC group: `x25519mlkem768`, `secp256r1mlkem768`, or `secp384r1mlkem1024`. |
 | `-4`, `--ipv4` | `false` | Resolve and connect over IPv4 only. |
 | `-6`, `--ipv6` | `false` | Resolve and connect over IPv6 only. |
+| `--all-ips` | `false` | Audit every resolved `A`/`AAAA` address for `--target` and flag per-IP verdict asymmetries. |
+| `--connect-to <IP>` | none | Connect directly to `<IP>` while preserving `--target` as TLS SNI and X.509 certificate hostname. |
 | `--mtu-chunk <BYTES>` | `512` | Maximum bytes per TCP write in the segmented hybrid probe (`> 0`). |
+| `--tls-record-size <BYTES>` | none | Cap TLS 1.3 handshake record size (`32..=16389` B, RFC 8446 §5.1) on segmented TCP probes, splitting `ClientHello` across multiple `0x16` TLS records. |
 | `--quic-initial-mtu <BYTES>` | `1228` | Initial QUIC IP-layer MTU (`>= 1228`, RFC 9000 §14.1). |
 | `--delay-ms <MS>` | none | Optional non-blocking pause between consecutive segments in TCP segmented probes. |
 | `--timeout-ms <MS>` | `5000` | Per-probe deadline in milliseconds. |
@@ -130,9 +142,9 @@ mlmtu diff baseline.json today.json --format sarif > regressions.sarif
 
 ## Architecture & Methodology
 
-- **Zero custom cryptography & pure `aws-lc-rs`:** All TLS 1.3 and QUIC cryptographic operations delegate to `rustls` (`0.23`) and `s2n-quic` (`1.93` via `s2n-quic-rustls`) backed exclusively by `aws-lc-rs`. `ring` is completely absent across all targets and dev-dependencies (`cargo tree -e all --target all -i ring` returns nothing).
-- **Why `s2n-quic` over `quinn`:** `s2n-quic` natively exposes `on_key_exchange_group` from `rustls` (without unstable feature flags), provides a typed zero-overhead event subscriber (`DatagramSent`, `PacketSent`, `PacketReceived` including `Retry`, `PacketLost`, `MtuUpdated`), supports `with_initial_mtu` + `with_gso_disabled()`, and keeps the entire dependency tree 100% `ring`-free on every target.
-- **Bidirectional passive TLS record telemetry (`FragmentedStream`):** Wraps `tokio::net::TcpStream` with `TCP_NODELAY`, caps outbound writes, and passively parses the initial 6-byte outbound `ClientHello` and inbound `ServerHello` TLS record headers (RFC 8446 §§4.1.2, 4.1.3, 5.1) alongside `time_to_first_server_byte_us` and `read_syscalls` using lock-free `Arc`-shared atomics (`MetricsHandle`).
+- **Zero custom cryptography & pure `aws-lc-rs`:** All TLS 1.3 and QUIC cryptographic operations delegate to `rustls` (`0.23`) and `s2n-quic` (`1.93` via `s2n-quic-rustls`) backed exclusively by `aws-lc-rs`. `ring` is completely absent across all targets and dev-dependencies, enforced on every CI push via `cargo tree -e all --target all -i ring`.
+- **Why `s2n-quic` over `quinn`:** `s2n-quic` natively exposes `on_key_exchange_group` from `rustls` (without unstable feature flags), provides a typed zero-overhead event subscriber (`DatagramSent`, `PacketSent` including RFC 9002 §6.2 PTO retransmissions, `PacketReceived` including `Retry`, `PacketLost`, `MtuUpdated`), supports `with_initial_mtu` + `with_gso_disabled()`, and keeps the entire dependency tree 100% `ring`-free on every target.
+- **Bidirectional passive TLS record telemetry (`FragmentedStream`):** Wraps `tokio::net::TcpStream` with `TCP_NODELAY`, caps outbound writes, supports optional TLS 1.3 record-level splitting via `rustls::ClientConfig::max_fragment_size` (`--tls-record-size`), and passively parses outbound `ClientHello` record counts/bytes (including multi-record flights), inbound `ServerHello` record bytes, RFC 8446 §4.1.4 `HelloRetryRequest` magic random detection, `time_to_first_server_byte_us`, and `read_syscalls` using lock-free `Arc`-shared atomics (`MetricsHandle`), alongside server certificate chain DER sizing from `rustls::Connection::peer_certificates()`.
 - **Typed failure classification (`FailureKind`):** Inspects `rustls::Error`, `io::ErrorKind`, and QUIC `CRYPTO_ERROR` (`0x0100..=0x01FF`, RFC 9001 §4.8) to distinguish explicit TLS alerts (`TlsAlert`) from silent path drops (`PeerReset`, `PeerEof`, `Timeout`), certificate errors (`CertificateRejected`), and connect failures (`TcpConnect`).
 - **Strict safety invariants:** `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and compile-time denial of `unwrap_used`, `expect_used`, `panic`, `todo`, and `unimplemented` outside `#[cfg(test)]`.
 

@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use crate::quic::{QuicMatrixReport, QuicVerdict};
 use crate::tls::{
     execute_tls_probe, FailureKind, HandshakeTelemetry, HybridGroup, KeyExchangeProfile,
-    ProbeConfig,
+    ProbeConfig, MAX_TLS_RECORD_SIZE, MIN_TLS_RECORD_SIZE,
 };
 use crate::MlmtuError;
 
@@ -235,6 +235,10 @@ pub struct ProbeMatrixConfig {
     /// Maximum bytes per TCP write in the segmented hybrid probe. Must be
     /// greater than `0`.
     pub mtu_chunk_size: usize,
+    /// Optional TLS 1.3 handshake record size limit (`32..=16389` B, RFC 8446
+    /// Section 5.1) applied via `rustls::ClientConfig::max_fragment_size` on
+    /// segmented probes so `ClientHello` spans multiple `0x16` TLS records.
+    pub max_tls_record_size: Option<usize>,
     /// Optional pause between segments, applied to segmented probes only.
     pub inter_chunk_delay: Option<Duration>,
     /// Per-probe deadline covering TCP connect and TLS handshake.
@@ -265,6 +269,10 @@ pub struct ProbeMatrixReport {
     pub hybrid_group: HybridGroup,
     /// TCP write cap, in bytes, used by `hybrid_pqc_fragmented`.
     pub mtu_chunk_size: usize,
+    /// Optional TLS 1.3 record fragment cap, in bytes, applied to segmented
+    /// probes (`--tls-record-size`).
+    #[serde(default)]
+    pub max_tls_record_size: Option<usize>,
     /// Number of complete matrix runs executed (`>= 1`).
     #[serde(default = "default_one")]
     pub runs: usize,
@@ -381,33 +389,46 @@ pub async fn run_probe_matrix(config: ProbeMatrixConfig) -> Result<ProbeMatrixRe
     if config.repeat == 0 {
         return Err(MlmtuError::InvalidRepeatCount);
     }
+    if let Some(record_size) = config.max_tls_record_size {
+        if !(MIN_TLS_RECORD_SIZE..=MAX_TLS_RECORD_SIZE).contains(&record_size) {
+            return Err(MlmtuError::InvalidTlsRecordSize(record_size));
+        }
+    }
 
-    let make_probe = |profile, max_chunk_size, inter_chunk_delay| ProbeConfig {
-        target_host: config.target_host.clone(),
-        target_addr: config.target_addr.clone(),
-        profile,
-        max_chunk_size,
-        inter_chunk_delay,
-        timeout: config.timeout,
-        allow_invalid_certs: config.allow_invalid_certs,
-    };
+    let make_probe =
+        |profile, max_chunk_size, max_tls_record_size, inter_chunk_delay| ProbeConfig {
+            target_host: config.target_host.clone(),
+            target_addr: config.target_addr.clone(),
+            profile,
+            max_chunk_size,
+            max_tls_record_size,
+            inter_chunk_delay,
+            timeout: config.timeout,
+            allow_invalid_certs: config.allow_invalid_certs,
+        };
 
     let mut reports = Vec::with_capacity(config.repeat);
     for _ in 0..config.repeat {
         let baseline_classic =
-            execute_tls_probe(make_probe(config.group.classic_profile(), None, None)).await?;
+            execute_tls_probe(make_probe(config.group.classic_profile(), None, None, None)).await?;
         let hybrid_pqc_full =
-            execute_tls_probe(make_probe(config.group.hybrid_profile(), None, None)).await?;
+            execute_tls_probe(make_probe(config.group.hybrid_profile(), None, None, None)).await?;
         let hybrid_pqc_fragmented = execute_tls_probe(make_probe(
             config.group.hybrid_profile(),
             Some(config.mtu_chunk_size),
+            config.max_tls_record_size,
             config.inter_chunk_delay,
         ))
         .await?;
-        let browser_like_fallback =
-            execute_tls_probe(make_probe(config.group.browser_like_profile(), None, None)).await?;
+        let browser_like_fallback = execute_tls_probe(make_probe(
+            config.group.browser_like_profile(),
+            None,
+            None,
+            None,
+        ))
+        .await?;
 
-        reports.push(ProbeMatrixReport::from_probes_for_group(
+        let mut single = ProbeMatrixReport::from_probes_for_group(
             config.target_host.clone(),
             config.target_addr.clone(),
             config.group,
@@ -418,7 +439,9 @@ pub async fn run_probe_matrix(config: ProbeMatrixConfig) -> Result<ProbeMatrixRe
                 hybrid_pqc_fragmented,
                 browser_like_fallback,
             ],
-        ));
+        );
+        single.max_tls_record_size = config.max_tls_record_size;
+        reports.push(single);
     }
 
     let mut report = ProbeMatrixReport::combine_runs(reports)?;
@@ -448,7 +471,7 @@ async fn run_chunk_sweep<F>(
     make_probe: &F,
 ) -> Result<SweepReport, MlmtuError>
 where
-    F: Fn(KeyExchangeProfile, Option<usize>, Option<Duration>) -> ProbeConfig,
+    F: Fn(KeyExchangeProfile, Option<usize>, Option<usize>, Option<Duration>) -> ProbeConfig,
 {
     let hybrid_profile = config.group.hybrid_profile();
     let hybrid_name = config.group.hybrid_iana_name();
@@ -464,6 +487,7 @@ where
         let telemetry = execute_tls_probe(make_probe(
             hybrid_profile,
             Some(chunk),
+            config.max_tls_record_size,
             config.inter_chunk_delay,
         ))
         .await?;
@@ -494,6 +518,7 @@ where
             let telemetry = execute_tls_probe(make_probe(
                 hybrid_profile,
                 Some(mid),
+                config.max_tls_record_size,
                 config.inter_chunk_delay,
             ))
             .await?;
@@ -669,6 +694,7 @@ impl ProbeMatrixReport {
             target_addr,
             hybrid_group,
             mtu_chunk_size,
+            max_tls_record_size: None,
             runs: 1,
             verdict_consistent: true,
             run_verdicts: vec![verdict],
@@ -748,17 +774,25 @@ impl ProbeMatrixReport {
             ("Browser-style (full)", &self.browser_like_fallback),
         ];
         for (label, t) in rows {
-            let ch = t
-                .client_hello_bytes
-                .map_or_else(|| "-".into(), |b| b.to_string());
+            let ch = match (t.client_hello_bytes, t.client_hello_records) {
+                (Some(b), Some(r)) if r > 1 => format!("{b} ({r}r)"),
+                (Some(b), _) => b.to_string(),
+                (None, _) => "-".into(),
+            };
             let sh = t
                 .server_hello_bytes
                 .map_or_else(|| "-".into(), |b| b.to_string());
+            let negotiated_col = match (&t.negotiated_kx_group, t.hello_retry_request) {
+                (Some(g), true) => format!("{g} (HRR)"),
+                (Some(g), false) => g.clone(),
+                (None, true) => "- (HRR)".into(),
+                (None, false) => "-".into(),
+            };
             table.add_row(vec![
                 label.to_string(),
                 t.profile_requested.offered_groups().to_string(),
                 if t.succeeded { "PASS" } else { "FAIL" }.to_string(),
-                t.negotiated_kx_group.clone().unwrap_or_else(|| "-".into()),
+                negotiated_col,
                 format!("{ch} / {sh}"),
                 format!("{} / {}", t.bytes_sent, t.bytes_received),
                 t.write_syscalls.to_string(),
@@ -782,6 +816,10 @@ impl ProbeMatrixReport {
             String::new()
         };
 
+        let tls_record_suffix = self
+            .max_tls_record_size
+            .map_or_else(String::new, |sz| format!(" | TLS record cap {sz} B"));
+
         let server_overhead = if self.server_hello_overhead_bytes != 0 {
             format!(
                 " | ServerHello overhead: {:+} B",
@@ -791,10 +829,37 @@ impl ProbeMatrixReport {
             String::new()
         };
 
+        let cert_line = [
+            &self.hybrid_pqc_full,
+            &self.baseline_classic,
+            &self.browser_like_fallback,
+        ]
+        .into_iter()
+        .find_map(
+            |p| match (p.server_cert_chain_len, p.server_cert_chain_bytes) {
+                (Some(n), Some(b)) => Some(format!("Server cert chain: {n} certs ({b} B DER)")),
+                _ => None,
+            },
+        );
+        let any_hrr = [
+            &self.baseline_classic,
+            &self.hybrid_pqc_full,
+            &self.hybrid_pqc_fragmented,
+            &self.browser_like_fallback,
+        ]
+        .into_iter()
+        .any(|p| p.hello_retry_request);
+        let extra_meta = match (cert_line, any_hrr) {
+            (Some(c), true) => format!("{c} | HelloRetryRequest observed\n"),
+            (Some(c), false) => format!("{c}\n"),
+            (None, true) => "HelloRetryRequest observed\n".to_string(),
+            (None, false) => String::new(),
+        };
+
         let mut out = format!(
-            "mlmtu v{} | target {} ({}) | group {} | segmentation cap {} B{runs_suffix}\n{table}\n\
+            "mlmtu v{} | target {} ({}) | group {} | segmentation cap {} B{tls_record_suffix}{runs_suffix}\n{table}\n\
              ClientHello overhead (hybrid - classic): {:+} B{server_overhead}\n\
-             Verdict: {}\n{}\n",
+             {extra_meta}Verdict: {}\n{}\n",
             self.tool_version,
             self.target_host,
             self.target_addr,
@@ -880,8 +945,12 @@ mod tests {
             handshake_duration_us: 1500,
             bytes_sent: 1500,
             client_hello_bytes: Some(1427),
+            client_hello_records: Some(1),
             bytes_received: 2800,
             server_hello_bytes: Some(1215),
+            hello_retry_request: false,
+            server_cert_chain_len: None,
+            server_cert_chain_bytes: None,
             write_syscalls: 2,
             read_syscalls: 3,
             time_to_first_server_byte_us: Some(400),
@@ -1114,6 +1183,7 @@ mod tests {
             target_addr: addr.to_string(),
             group: HybridGroup::X25519MlKem768,
             mtu_chunk_size: 256,
+            max_tls_record_size: None,
             inter_chunk_delay: delay,
             timeout: Duration::from_secs(5),
             allow_invalid_certs: true,

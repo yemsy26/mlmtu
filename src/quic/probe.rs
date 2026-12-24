@@ -87,8 +87,16 @@ pub struct QuicHandshakeTelemetry {
     pub initial_packets_sent: u64,
     /// `true` if a QUIC `Retry` packet (RFC 9000, Section 17.2.5) arrived.
     pub retry_received: bool,
-    /// Number of QUIC packets declared lost during the handshake.
+    /// Number of QUIC packets declared lost via RFC 9002 Section 6.1
+    /// (acknowledgment-based loss detection) during the handshake.
     pub packets_lost: u64,
+    /// Number of QUIC Probe Timeout (PTO) loss-recovery probe packets
+    /// transmitted (RFC 9002, Section 6.2; `TransmissionMode::LossRecoveryProbing`).
+    /// Unlike `packets_lost`, this increments even when a middlebox silently
+    /// drops the 2nd Initial datagram and every retransmission of it (so no
+    /// higher packet number is ever acknowledged).
+    #[serde(default)]
+    pub pto_retransmissions: u64,
     /// Latest path MTU reported by `s2n-quic`, if an MTU event fired.
     pub observed_mtu: Option<u16>,
     /// Human-readable cause of failure; `None` on success.
@@ -98,7 +106,7 @@ pub struct QuicHandshakeTelemetry {
 }
 
 /// Shared mutable state updated by [`QuicTelemetrySubscriber`].
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct QuicCollector {
     first_tx_at: Option<Instant>,
     ttfb_us: Option<u64>,
@@ -112,6 +120,7 @@ struct QuicCollector {
     initial_packets_sent: u64,
     retry_received: bool,
     packets_lost: u64,
+    pto_retransmissions: u64,
     observed_mtu: Option<u16>,
     tls_failure_detail: Option<String>,
 }
@@ -204,8 +213,20 @@ impl Subscriber for QuicTelemetrySubscriber {
         _meta: &ConnectionMeta,
         event: &events::PacketSent,
     ) {
-        if matches!(event.packet_header, events::PacketHeader::Initial { .. }) {
-            self.with_state(|s| s.initial_packets_sent = s.initial_packets_sent.saturating_add(1));
+        let is_initial = matches!(event.packet_header, events::PacketHeader::Initial { .. });
+        let is_pto = matches!(
+            event.transmission_mode,
+            events::TransmissionMode::LossRecoveryProbing { .. }
+        );
+        if is_initial || is_pto {
+            self.with_state(|s| {
+                if is_initial {
+                    s.initial_packets_sent = s.initial_packets_sent.saturating_add(1);
+                }
+                if is_pto {
+                    s.pto_retransmissions = s.pto_retransmissions.saturating_add(1);
+                }
+            });
         }
     }
 
@@ -310,7 +331,8 @@ pub async fn execute_quic_probe(
         return Err(MlmtuError::InvalidQuicMtu(config.initial_mtu));
     }
 
-    let tls_config = build_tls_client_config(config.profile, config.allow_invalid_certs, H3_ALPN)?;
+    let tls_config =
+        build_tls_client_config(config.profile, config.allow_invalid_certs, H3_ALPN, None)?;
     let tls_provider = s2n_quic::provider::tls::rustls::Client::from(Arc::new(tls_config));
 
     let bind_addr = match config.target_addr {
@@ -380,43 +402,26 @@ pub async fn execute_quic_probe(
     // Stop the endpoint task cleanly after capturing the handshake result.
     drop(client);
 
-    let snap = collector
-        .lock()
-        .map(|g| {
-            (
-                g.negotiated_kx_group.clone(),
-                g.ttfb_us,
-                g.udp_datagrams_sent,
-                g.udp_bytes_sent,
-                g.max_outbound_datagram_bytes,
-                g.udp_datagrams_received,
-                g.udp_bytes_received,
-                g.max_inbound_datagram_bytes,
-                g.initial_packets_sent,
-                g.retry_received,
-                g.packets_lost,
-                g.observed_mtu,
-            )
-        })
-        .unwrap_or_default();
+    let snap = collector.lock().map(|g| g.clone()).unwrap_or_default();
 
     Ok(QuicHandshakeTelemetry {
         profile_requested: config.profile,
         succeeded,
-        negotiated_kx_group: snap.0,
+        negotiated_kx_group: snap.negotiated_kx_group,
         alpn_protocol,
         handshake_duration_us,
-        time_to_first_server_byte_us: snap.1,
-        udp_datagrams_sent: snap.2,
-        udp_bytes_sent: snap.3,
-        max_outbound_datagram_bytes: snap.4,
-        udp_datagrams_received: snap.5,
-        udp_bytes_received: snap.6,
-        max_inbound_datagram_bytes: snap.7,
-        initial_packets_sent: snap.8,
-        retry_received: snap.9,
-        packets_lost: snap.10,
-        observed_mtu: snap.11,
+        time_to_first_server_byte_us: snap.ttfb_us,
+        udp_datagrams_sent: snap.udp_datagrams_sent,
+        udp_bytes_sent: snap.udp_bytes_sent,
+        max_outbound_datagram_bytes: snap.max_outbound_datagram_bytes,
+        udp_datagrams_received: snap.udp_datagrams_received,
+        udp_bytes_received: snap.udp_bytes_received,
+        max_inbound_datagram_bytes: snap.max_inbound_datagram_bytes,
+        initial_packets_sent: snap.initial_packets_sent,
+        retry_received: snap.retry_received,
+        packets_lost: snap.packets_lost,
+        pto_retransmissions: snap.pto_retransmissions,
+        observed_mtu: snap.observed_mtu,
         failure_reason,
         failure_kind,
     })
@@ -677,7 +682,7 @@ impl QuicMatrixReport {
                 "UDP TX (dg/B)",
                 "Initials",
                 "Retry",
-                "Lost",
+                "Lost/PTO",
                 "TTFB (ms)",
                 "Latency (ms)",
                 "Failure Kind",
@@ -697,7 +702,7 @@ impl QuicMatrixReport {
                 format!("{} / {}", t.udp_datagrams_sent, t.udp_bytes_sent),
                 t.initial_packets_sent.to_string(),
                 if t.retry_received { "yes" } else { "no" }.to_string(),
-                t.packets_lost.to_string(),
+                format!("{} / {}", t.packets_lost, t.pto_retransmissions),
                 t.time_to_first_server_byte_us
                     .map_or_else(|| "-".into(), |us| format!("{:.2}", us as f64 / 1000.0)),
                 format!("{:.2}", t.handshake_duration_us as f64 / 1000.0),
@@ -853,5 +858,213 @@ mod tests {
             run_quic_matrix(cfg).await,
             Err(MlmtuError::InvalidQuicMtu(1199))
         ));
+    }
+
+    #[derive(Clone, Copy)]
+    enum UdpDropMode {
+        /// Forward the 1st Initial; if a 2nd datagram arrives before any
+        /// server reply (multi-datagram hybrid Initial flight), permanently
+        /// drop that 2nd Initial and all subsequent retransmissions.
+        PermanentSecondInitial,
+        /// Drop only the first transmission of the 2nd datagram (`seq == 2`)
+        /// on a multi-Initial flight, forwarding subsequent PTO
+        /// retransmissions so RFC 9002 ACK-based loss detection fires.
+        TransientSecondInitial,
+    }
+
+    /// Spawns a UDP proxy in front of `upstream` enforcing `mode` per client
+    /// ephemeral UDP port.
+    async fn spawn_udp_drop_proxy(
+        upstream: SocketAddr,
+        mode: UdpDropMode,
+    ) -> anyhow::Result<SocketAddr> {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+        let addr = front.local_addr()?;
+
+        tokio::spawn(async move {
+            struct ClientRelay {
+                back: Arc<UdpSocket>,
+                server_responded: Arc<AtomicBool>,
+                multi_initial_detected: AtomicBool,
+                client_datagrams: AtomicUsize,
+            }
+
+            let mut clients: HashMap<SocketAddr, ClientRelay> = HashMap::new();
+            let mut buf = vec![0u8; 4096];
+
+            while let Ok((n, client_addr)) = front.recv_from(&mut buf).await {
+                let relay = match clients.get(&client_addr) {
+                    Some(r) => r,
+                    None => {
+                        let Ok(back) = UdpSocket::bind("127.0.0.1:0").await else {
+                            continue;
+                        };
+                        if back.connect(upstream).await.is_err() {
+                            continue;
+                        }
+                        let back = Arc::new(back);
+                        let server_responded = Arc::new(AtomicBool::new(false));
+                        let back_rx = Arc::clone(&back);
+                        let front_tx = Arc::clone(&front);
+                        let responded_tx = Arc::clone(&server_responded);
+                        tokio::spawn(async move {
+                            let mut sbuf = vec![0u8; 4096];
+                            while let Ok(sn) = back_rx.recv(&mut sbuf).await {
+                                responded_tx.store(true, Ordering::Relaxed);
+                                let _ = front_tx.send_to(&sbuf[..sn], client_addr).await;
+                            }
+                        });
+                        clients.insert(
+                            client_addr,
+                            ClientRelay {
+                                back,
+                                server_responded,
+                                multi_initial_detected: AtomicBool::new(false),
+                                client_datagrams: AtomicUsize::new(0),
+                            },
+                        );
+                        let Some(r) = clients.get(&client_addr) else {
+                            continue;
+                        };
+                        r
+                    }
+                };
+
+                let seq = relay.client_datagrams.fetch_add(1, Ordering::Relaxed) + 1;
+                if seq == 2 && !relay.server_responded.load(Ordering::Relaxed) {
+                    relay.multi_initial_detected.store(true, Ordering::Relaxed);
+                }
+                let drop_packet = if relay.multi_initial_detected.load(Ordering::Relaxed) {
+                    match mode {
+                        UdpDropMode::PermanentSecondInitial => seq >= 2,
+                        UdpDropMode::TransientSecondInitial => seq == 2,
+                    }
+                } else {
+                    false
+                };
+                if !drop_packet {
+                    let _ = relay.back.send(&buf[..n]).await;
+                }
+            }
+        });
+
+        Ok(addr)
+    }
+
+    #[tokio::test]
+    async fn quic_udp_proxy_dropping_second_initial_reports_hybrid_blocked() -> anyhow::Result<()> {
+        let upstream = spawn_quic_server(aws_lc_rs::default_provider()).await?;
+        let proxy = spawn_udp_drop_proxy(upstream, UdpDropMode::PermanentSecondInitial).await?;
+
+        let mut cfg = matrix_cfg(proxy, HybridGroup::X25519MlKem768);
+        cfg.timeout = Duration::from_millis(800);
+        let report = run_quic_matrix(cfg).await?;
+
+        assert!(
+            report.baseline_classic.succeeded,
+            "classic baseline failed: {:?}",
+            report.baseline_classic
+        );
+        assert_eq!(
+            report.verdict,
+            QuicVerdict::QuicHybridBlockedOrDropped,
+            "{report:?}"
+        );
+        assert_eq!(report.verdict.exit_code(), 2);
+        assert!(
+            report.hybrid_pqc.udp_datagrams_sent >= 3,
+            "expected multi-Initial + PTO datagrams, got {}",
+            report.hybrid_pqc.udp_datagrams_sent
+        );
+        assert!(
+            report.hybrid_pqc.pto_retransmissions >= 1,
+            "expected RFC 9002 §6.2 PTO retransmissions when 2nd Initial is silently dropped, got {:?}",
+            report.hybrid_pqc
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quic_udp_proxy_transient_drop_triggers_rfc9002_packet_loss() -> anyhow::Result<()> {
+        let upstream = spawn_quic_server(aws_lc_rs::default_provider()).await?;
+        let proxy = spawn_udp_drop_proxy(upstream, UdpDropMode::TransientSecondInitial).await?;
+
+        let report = run_quic_matrix(matrix_cfg(proxy, HybridGroup::X25519MlKem768)).await?;
+
+        assert_eq!(report.verdict, QuicVerdict::QuicPqcReady, "{report:?}");
+        assert!(
+            report.hybrid_pqc.packets_lost >= 1,
+            "expected RFC 9002 §6.1 ACK-confirmed packet loss, got {:?}",
+            report.hybrid_pqc
+        );
+        assert!(
+            report.hybrid_pqc.pto_retransmissions >= 1,
+            "expected PTO recovery probe, got {:?}",
+            report.hybrid_pqc
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quic_server_retry_packet_sets_retry_received() -> anyhow::Result<()> {
+        use s2n_quic::provider::endpoint_limits;
+
+        let CertifiedKey { cert, key_pair } =
+            generate_simple_self_signed(vec!["localhost".to_string()])?;
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+        let mut server_config =
+            ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], key)?;
+        server_config.alpn_protocols = vec![b"h3".to_vec()];
+        let tls = s2n_quic::provider::tls::rustls::Server::from(Arc::new(server_config));
+
+        // Setting inflight_handshake_limit(0) makes s2n-quic emit a real
+        // RFC 9000 §17.2.5 Retry packet on every unvalidated Initial and then
+        // permit the connection once the client echoes the Retry token.
+        let limits = endpoint_limits::Default::builder()
+            .with_inflight_handshake_limit(0)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .build()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let mut server = Server::builder()
+            .with_tls(tls)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .with_io("127.0.0.1:0")
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .with_endpoint_limits(limits)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .start()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let addr = server.local_addr()?;
+
+        tokio::spawn(async move {
+            while let Some(mut conn) = server.accept().await {
+                tokio::spawn(async move {
+                    let _ = conn.accept_bidirectional_stream().await;
+                });
+            }
+        });
+
+        let report = run_quic_matrix(matrix_cfg(addr, HybridGroup::X25519MlKem768)).await?;
+        assert_eq!(report.verdict, QuicVerdict::QuicPqcReady, "{report:?}");
+        assert_eq!(report.verdict.exit_code(), 0);
+        assert!(
+            report.hybrid_pqc.retry_received,
+            "expected retry_received == true, got {:?}",
+            report.hybrid_pqc
+        );
+        assert!(
+            report.baseline_classic.retry_received,
+            "expected classic retry_received == true, got {:?}",
+            report.baseline_classic
+        );
+        assert!(report.verdict_summary.contains("QUIC Retry"));
+        Ok(())
     }
 }

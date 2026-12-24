@@ -48,8 +48,56 @@ jobs:
       - name: Run tests
         run: cargo test --all-targets
 
+      - name: Verify zero ring dependency across all targets
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          OUT="$(cargo tree -e all --target all -i ring 2>&1 || true)"
+          echo "${OUT}"
+          if echo "${OUT}" | grep -qE '^ring v|─ ring v'; then
+            echo "ERROR: ring crate detected in dependency tree!"
+            exit 1
+          fi
+
       - name: Build release binary
         run: cargo build --release
+
+  docker-and-action:
+    name: Docker & GitHub Action Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and run Docker image
+        run: |
+          set -euo pipefail
+          docker build -t mlmtu:ci .
+          docker run --rm mlmtu:ci --version
+
+      - name: Install Rust toolchain for action.yml source smoke test
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test composite action.yml (version=source)
+        id: action_smoke
+        continue-on-error: true
+        uses: ./
+        with:
+          version: source
+          target: 127.0.0.1
+          port: "1"
+          timeout-ms: "200"
+          format: json
+          output-file: action-smoke.json
+
+      - name: Verify composite action output and exit code
+        run: |
+          set -euo pipefail
+          test "${{ steps.action_smoke.outputs.exit-code }}" = "1"
+          jq -e '.verdict == "EndpointUnreachableOrTlsError"' action-smoke.json
 
   security-audit:
     name: Security Audit (RustSec)

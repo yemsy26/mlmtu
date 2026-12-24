@@ -31,6 +31,18 @@ inputs:
     description: "TCP write chunk cap in bytes for segmented hybrid probe."
     required: false
     default: "512"
+  tls-record-size:
+    description: "Optional TLS 1.3 handshake record size cap (32..=16389 B, RFC 8446 §5.1)."
+    required: false
+    default: ""
+  all-ips:
+    description: "Audit every resolved A/AAAA address for `target` and flag per-IP asymmetries (true/false)."
+    required: false
+    default: "false"
+  connect-to:
+    description: "Optional IP address to connect to directly while keeping `target` as TLS SNI."
+    required: false
+    default: ""
   quic-initial-mtu:
     description: "Initial QUIC IP-layer MTU in bytes (>= 1228)."
     required: false
@@ -68,9 +80,9 @@ inputs:
     required: false
     default: "false"
   version:
-    description: "Release tag to download (e.g. v0.3.0) or `source` to build from action checkout."
+    description: "Release tag to download (e.g. v0.4.0) or `source` to build from action checkout."
     required: false
-    default: "v0.3.0"
+    default: "v0.4.0"
 
 outputs:
   exit-code:
@@ -95,8 +107,14 @@ runs:
 
         if [ "${MLMTU_VERSION}" = "source" ]; then
           cargo build --release --locked --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml"
-          cp "${GITHUB_ACTION_PATH}/target/release/mlmtu"* "${BIN_DIR}/"
-          echo "bin=${BIN_DIR}/mlmtu" >> "${GITHUB_OUTPUT}"
+          if [ -f "${GITHUB_ACTION_PATH}/target/release/mlmtu.exe" ]; then
+            cp "${GITHUB_ACTION_PATH}/target/release/mlmtu.exe" "${BIN_DIR}/mlmtu.exe"
+            echo "bin=${BIN_DIR}/mlmtu.exe" >> "${GITHUB_OUTPUT}"
+          else
+            cp "${GITHUB_ACTION_PATH}/target/release/mlmtu" "${BIN_DIR}/mlmtu"
+            chmod +x "${BIN_DIR}/mlmtu"
+            echo "bin=${BIN_DIR}/mlmtu" >> "${GITHUB_OUTPUT}"
+          fi
           exit 0
         fi
 
@@ -110,7 +128,8 @@ runs:
           *)
             echo "No prebuilt archive for ${OS}/${ARCH}; building from source..."
             cargo build --release --locked --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml"
-            cp "${GITHUB_ACTION_PATH}/target/release/mlmtu"* "${BIN_DIR}/"
+            cp "${GITHUB_ACTION_PATH}/target/release/mlmtu" "${BIN_DIR}/mlmtu"
+            chmod +x "${BIN_DIR}/mlmtu"
             echo "bin=${BIN_DIR}/mlmtu" >> "${GITHUB_OUTPUT}"
             exit 0
             ;;
@@ -153,6 +172,9 @@ runs:
         IN_PROTO: ${{ inputs.proto }}
         IN_GROUP: ${{ inputs.group }}
         IN_MTU_CHUNK: ${{ inputs.mtu-chunk }}
+        IN_TLS_RECORD_SIZE: ${{ inputs.tls-record-size }}
+        IN_ALL_IPS: ${{ inputs.all-ips }}
+        IN_CONNECT_TO: ${{ inputs.connect-to }}
         IN_QUIC_MTU: ${{ inputs.quic-initial-mtu }}
         IN_DELAY_MS: ${{ inputs.delay-ms }}
         IN_TIMEOUT_MS: ${{ inputs.timeout-ms }}
@@ -175,11 +197,14 @@ runs:
           --concurrency "${IN_CONCURRENCY}"
           --format "${IN_FORMAT}"
         )
-        [ -n "${IN_TARGET}" ] && ARGS+=(--target "${IN_TARGET}")
-        [ -n "${IN_FILE}" ] && ARGS+=(--file "${IN_FILE}")
-        [ -n "${IN_DELAY_MS}" ] && ARGS+=(--delay-ms "${IN_DELAY_MS}")
-        [ "${IN_SWEEP}" = "true" ] && ARGS+=(--sweep)
-        [ "${IN_INSECURE}" = "true" ] && ARGS+=(--insecure)
+        if [ -n "${IN_TARGET}" ]; then ARGS+=(--target "${IN_TARGET}"); fi
+        if [ -n "${IN_FILE}" ]; then ARGS+=(--file "${IN_FILE}"); fi
+        if [ -n "${IN_TLS_RECORD_SIZE}" ]; then ARGS+=(--tls-record-size "${IN_TLS_RECORD_SIZE}"); fi
+        if [ "${IN_ALL_IPS}" = "true" ]; then ARGS+=(--all-ips); fi
+        if [ -n "${IN_CONNECT_TO}" ]; then ARGS+=(--connect-to "${IN_CONNECT_TO}"); fi
+        if [ -n "${IN_DELAY_MS}" ]; then ARGS+=(--delay-ms "${IN_DELAY_MS}"); fi
+        if [ "${IN_SWEEP}" = "true" ]; then ARGS+=(--sweep); fi
+        if [ "${IN_INSECURE}" = "true" ]; then ARGS+=(--insecure); fi
 
         set +e
         if [ -n "${IN_OUTPUT_FILE}" ]; then

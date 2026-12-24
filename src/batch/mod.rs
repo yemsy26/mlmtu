@@ -4,7 +4,8 @@
 //! exhaust OS file descriptors or distort handshake latency measurements,
 //! while preserving the input target order in [`BatchReport`].
 
-use std::net::IpAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +19,7 @@ use tokio::task::JoinSet;
 use crate::net::{resolve_target, IpFamily};
 use crate::quic::{run_quic_matrix, QuicMatrixConfig, QuicMatrixReport, MIN_QUIC_INITIAL_MTU};
 use crate::report::{run_probe_matrix, ProbeMatrixConfig, ProbeMatrixReport};
-use crate::tls::HybridGroup;
+use crate::tls::{HybridGroup, MAX_TLS_RECORD_SIZE, MIN_TLS_RECORD_SIZE};
 use crate::MlmtuError;
 
 /// Transport protocol mode selected for auditing (`--proto`).
@@ -129,6 +130,9 @@ pub struct BatchConfig {
     pub group: HybridGroup,
     /// TCP write cap for segmented probes (`> 0`).
     pub mtu_chunk_size: usize,
+    /// Optional TLS 1.3 handshake record cap (`32..=16389` B, RFC 8446 §5.1)
+    /// applied to segmented TCP probes.
+    pub max_tls_record_size: Option<usize>,
     /// Initial QUIC IP MTU (`>= 1228`).
     pub quic_initial_mtu: u16,
     /// Optional inter-chunk pause on TCP segmented probes.
@@ -199,6 +203,29 @@ pub struct BatchReport {
 }
 
 impl BatchReport {
+    /// Returns `true` when multiple resolved IP entries for the same
+    /// `(target_host, port)` (e.g. from `--all-ips`) produced different
+    /// verdicts or error states, exposing asymmetric backend/VIP behavior.
+    pub fn has_ip_asymmetry(&self) -> bool {
+        let mut seen: HashMap<(&str, u16), (Option<_>, Option<_>, bool)> = HashMap::new();
+        for entry in &self.entries {
+            let sig = (
+                entry.tcp.as_ref().map(|r| r.verdict),
+                entry.quic.as_ref().map(|r| r.verdict),
+                entry.error.is_some(),
+            );
+            let key = (entry.target_host.as_str(), entry.port);
+            if let Some(prev) = seen.get(&key) {
+                if *prev != sig {
+                    return true;
+                }
+            } else {
+                seen.insert(key, sig);
+            }
+        }
+        false
+    }
+
     /// Aggregate CLI exit code across all targets (`1` if any target
     /// errored/unreachable/inconclusive, else `2` if any target lacks PQC or
     /// shows middlebox interference, else `0`).
@@ -261,26 +288,31 @@ impl BatchReport {
         let healthy = self.entries.iter().filter(|e| e.exit_code() == 0).count();
         let degraded = self.entries.iter().filter(|e| e.exit_code() == 2).count();
         let errors = self.entries.iter().filter(|e| e.exit_code() == 1).count();
+        let asymmetry_note = if self.has_ip_asymmetry() {
+            "WARNING: asymmetric verdicts detected across resolved IPs for the same host\n"
+        } else {
+            ""
+        };
 
         format!(
             "mlmtu v{} | batch audit ({} targets, group {}, concurrency {})\n{table}\n\
-             Summary: {healthy} PQC-ready, {degraded} degraded/no-PQC, {errors} unreachable/error\n",
+             Summary: {healthy} PQC-ready, {degraded} degraded/no-PQC, {errors} unreachable/error\n\
+             {asymmetry_note}",
             self.tool_version, self.total_targets, self.hybrid_group, self.concurrency
         )
     }
 }
 
-/// Runs a bounded-concurrency audit across `config.targets`.
-///
-/// # Errors
-///
-/// Validates shared configuration upfront (`mtu_chunk_size > 0`,
-/// `repeat >= 1`, `concurrency >= 1`, and `quic_initial_mtu >= 1228` when
-/// QUIC is enabled). Individual target DNS/network errors are recorded in
-/// [`BatchEntry::error`] rather than aborting the batch.
-pub async fn run_batch_audit(config: BatchConfig) -> Result<BatchReport, MlmtuError> {
+fn validate_batch_config(config: &BatchConfig) -> Result<(), MlmtuError> {
     if config.mtu_chunk_size == 0 && !matches!(config.proto, ProtoMode::Quic) {
         return Err(MlmtuError::InvalidChunkSize);
+    }
+    if let Some(record_size) = config.max_tls_record_size {
+        if !matches!(config.proto, ProtoMode::Quic)
+            && !(MIN_TLS_RECORD_SIZE..=MAX_TLS_RECORD_SIZE).contains(&record_size)
+        {
+            return Err(MlmtuError::InvalidTlsRecordSize(record_size));
+        }
     }
     if config.repeat == 0 {
         return Err(MlmtuError::InvalidRepeatCount);
@@ -293,6 +325,20 @@ pub async fn run_batch_audit(config: BatchConfig) -> Result<BatchReport, MlmtuEr
     {
         return Err(MlmtuError::InvalidQuicMtu(config.quic_initial_mtu));
     }
+    Ok(())
+}
+
+/// Runs a bounded-concurrency audit across `config.targets`.
+///
+/// # Errors
+///
+/// Validates shared configuration upfront (`mtu_chunk_size > 0`,
+/// `max_tls_record_size` in `32..=16389`, `repeat >= 1`, `concurrency >= 1`,
+/// and `quic_initial_mtu >= 1228` when QUIC is enabled). Individual target
+/// DNS/network errors are recorded in [`BatchEntry::error`] rather than
+/// aborting the batch.
+pub async fn run_batch_audit(config: BatchConfig) -> Result<BatchReport, MlmtuError> {
+    validate_batch_config(&config)?;
 
     let total_targets = config.targets.len();
     let shared_cfg = Arc::new(config);
@@ -343,6 +389,77 @@ pub async fn run_batch_audit(config: BatchConfig) -> Result<BatchReport, MlmtuEr
     })
 }
 
+/// Audits every pre-resolved IP address in `addrs` for the same TLS SNI
+/// `host` (`--all-ips`), preserving address order and exposing per-VIP
+/// asymmetries.
+///
+/// # Errors
+///
+/// Validates shared configuration upfront and returns
+/// [`MlmtuError::DnsResolution`] if `addrs` is empty.
+pub async fn run_multi_ip_audit(
+    host: String,
+    addrs: Vec<SocketAddr>,
+    config: BatchConfig,
+) -> Result<BatchReport, MlmtuError> {
+    validate_batch_config(&config)?;
+    if addrs.is_empty() {
+        return Err(MlmtuError::DnsResolution(format!(
+            "no resolved IP addresses provided for {host}"
+        )));
+    }
+
+    let total_targets = addrs.len();
+    let shared_cfg = Arc::new(config);
+    let shared_host = Arc::new(host);
+    let sem = Arc::new(Semaphore::new(shared_cfg.concurrency));
+    let mut set = JoinSet::new();
+
+    for (idx, addr) in addrs.into_iter().enumerate() {
+        let cfg = Arc::clone(&shared_cfg);
+        let host = Arc::clone(&shared_host);
+        let sem = Arc::clone(&sem);
+        set.spawn(async move {
+            let _permit = match sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    return (
+                        idx,
+                        BatchEntry {
+                            target_host: (*host).clone(),
+                            port: addr.port(),
+                            target_addr: Some(addr.to_string()),
+                            tcp: None,
+                            quic: None,
+                            error: Some("batch concurrency semaphore closed".into()),
+                        },
+                    )
+                }
+            };
+            let entry = audit_resolved_addr(&host, addr.port(), addr, &cfg).await;
+            (idx, entry)
+        });
+    }
+
+    let mut indexed = Vec::with_capacity(total_targets);
+    while let Some(joined) = set.join_next().await {
+        if let Ok(item) = joined {
+            indexed.push(item);
+        }
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    let entries: Vec<BatchEntry> = indexed.into_iter().map(|(_, e)| e).collect();
+
+    Ok(BatchReport {
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        proto: shared_cfg.proto,
+        hybrid_group: shared_cfg.group,
+        concurrency: shared_cfg.concurrency,
+        total_targets,
+        entries,
+    })
+}
+
 async fn audit_one_target(spec: &TargetSpec, cfg: &BatchConfig) -> BatchEntry {
     let resolved = match resolve_target(&spec.host, spec.port, cfg.family, cfg.timeout).await {
         Ok(addr) => addr,
@@ -358,16 +475,26 @@ async fn audit_one_target(spec: &TargetSpec, cfg: &BatchConfig) -> BatchEntry {
         }
     };
 
+    audit_resolved_addr(&spec.host, spec.port, resolved, cfg).await
+}
+
+async fn audit_resolved_addr(
+    host: &str,
+    port: u16,
+    resolved: SocketAddr,
+    cfg: &BatchConfig,
+) -> BatchEntry {
     let mut tcp = None;
     let mut quic = None;
     let mut error = None;
 
     if matches!(cfg.proto, ProtoMode::Tcp | ProtoMode::Both) {
         let matrix_cfg = ProbeMatrixConfig {
-            target_host: spec.host.clone(),
+            target_host: host.to_string(),
             target_addr: resolved.to_string(),
             group: cfg.group,
             mtu_chunk_size: cfg.mtu_chunk_size,
+            max_tls_record_size: cfg.max_tls_record_size,
             inter_chunk_delay: cfg.inter_chunk_delay,
             timeout: cfg.timeout,
             allow_invalid_certs: cfg.allow_invalid_certs,
@@ -382,7 +509,7 @@ async fn audit_one_target(spec: &TargetSpec, cfg: &BatchConfig) -> BatchEntry {
 
     if error.is_none() && matches!(cfg.proto, ProtoMode::Quic | ProtoMode::Both) {
         let quic_cfg = QuicMatrixConfig {
-            target_host: spec.host.clone(),
+            target_host: host.to_string(),
             target_addr: resolved,
             group: cfg.group,
             initial_mtu: cfg.quic_initial_mtu,
@@ -396,8 +523,8 @@ async fn audit_one_target(spec: &TargetSpec, cfg: &BatchConfig) -> BatchEntry {
     }
 
     BatchEntry {
-        target_host: spec.host.clone(),
-        port: spec.port,
+        target_host: host.to_string(),
+        port,
         target_addr: Some(resolved.to_string()),
         tcp,
         quic,
@@ -476,6 +603,7 @@ mod tests {
             family: IpFamily::V4,
             group: HybridGroup::X25519MlKem768,
             mtu_chunk_size: 256,
+            max_tls_record_size: None,
             quic_initial_mtu: MIN_QUIC_INITIAL_MTU,
             inter_chunk_delay: None,
             timeout: Duration::from_secs(5),
@@ -512,6 +640,7 @@ mod tests {
             family: IpFamily::Any,
             group: HybridGroup::X25519MlKem768,
             mtu_chunk_size: 512,
+            max_tls_record_size: None,
             quic_initial_mtu: MIN_QUIC_INITIAL_MTU,
             inter_chunk_delay: None,
             timeout: Duration::from_secs(1),
@@ -522,5 +651,93 @@ mod tests {
         })
         .await;
         assert!(matches!(res, Err(MlmtuError::InvalidConcurrency)));
+    }
+
+    #[tokio::test]
+    async fn multi_ip_audit_detects_asymmetry_between_healthy_and_blocking_node(
+    ) -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let healthy_addr = spawn_tls_server(aws_lc_rs::default_provider()).await?;
+
+        // Second node emulates a blocking VIP that drops ClientHello > 1,000 B.
+        let upstream = spawn_tls_server(aws_lc_rs::default_provider()).await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let blocking_addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut record = Vec::new();
+                    let mut buf = vec![0u8; 16 * 1024];
+                    loop {
+                        let Ok(n) = client.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        record.extend_from_slice(&buf[..n]);
+                        if record.len() < 5 {
+                            continue;
+                        }
+                        let len = usize::from(u16::from_be_bytes([record[3], record[4]]));
+                        if len > 1000 {
+                            return;
+                        }
+                        if record.len() >= 5 + len {
+                            break;
+                        }
+                    }
+                    if let Ok(mut up) = TcpStream::connect(upstream).await {
+                        if up.write_all(&record).await.is_ok() {
+                            let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut report = run_multi_ip_audit(
+            "localhost".into(),
+            vec![healthy_addr, blocking_addr],
+            BatchConfig {
+                targets: vec![],
+                proto: ProtoMode::Tcp,
+                family: IpFamily::V4,
+                group: HybridGroup::X25519MlKem768,
+                mtu_chunk_size: 256,
+                max_tls_record_size: None,
+                quic_initial_mtu: MIN_QUIC_INITIAL_MTU,
+                inter_chunk_delay: None,
+                timeout: Duration::from_secs(5),
+                allow_invalid_certs: true,
+                repeat: 1,
+                sweep: false,
+                concurrency: 2,
+            },
+        )
+        .await?;
+
+        assert_eq!(report.total_targets, 2);
+        assert_eq!(
+            report.entries[0].tcp.as_ref().map(|r| r.verdict),
+            Some(DiagnosticVerdict::PqcReadyAndFragmentResilient)
+        );
+        assert_eq!(
+            report.entries[1].tcp.as_ref().map(|r| r.verdict),
+            Some(DiagnosticVerdict::LargeClientHelloBlocked)
+        );
+        assert_eq!(report.exit_code(), 2);
+
+        // Normalize port to 443 (as in production --all-ips) to confirm
+        // asymmetry detection and warning rendering for same-host VIPs.
+        report.entries[0].port = 443;
+        report.entries[1].port = 443;
+        assert!(report.has_ip_asymmetry());
+        assert!(report
+            .render_table()
+            .contains("WARNING: asymmetric verdicts detected"));
+        Ok(())
     }
 }

@@ -420,3 +420,124 @@ async fn cli_quic_and_sarif_and_batch_and_diff_e2e() -> anyhow::Result<()> {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn cli_connect_to_preserves_sni_and_tls_record_size_splits_records() -> anyhow::Result<()> {
+    use std::sync::Mutex;
+
+    // Spawn a TLS 1.3 PQC server that records the SNI sent by each client.
+    let CertifiedKey { cert, key_pair } =
+        generate_simple_self_signed(vec!["localhost".to_string()])?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+    let server_config =
+        ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)?;
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let port = addr.port().to_string();
+
+    let observed_snis: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let snis_bg = Arc::clone(&observed_snis);
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let snis = Arc::clone(&snis_bg);
+            tokio::spawn(async move {
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let sni = tls.get_ref().1.server_name().map(str::to_string);
+                    if let Ok(mut guard) = snis.lock() {
+                        guard.push(sni);
+                    }
+                    let mut sink = Vec::new();
+                    let _ = tls.read_to_end(&mut sink).await;
+                }
+            });
+        }
+    });
+
+    // 1. --target localhost --connect-to 127.0.0.1 --tls-record-size 512 --mtu-chunk 16384
+    let out = run_cli(&[
+        "--target",
+        "localhost",
+        "--connect-to",
+        "127.0.0.1",
+        "--port",
+        &port,
+        "--tls-record-size",
+        "512",
+        "--mtu-chunk",
+        "16384",
+        "--insecure",
+        "--json",
+    ])
+    .await?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["verdict"], "PqcReadyAndFragmentResilient");
+    assert_eq!(report["target_host"], "localhost");
+    assert_eq!(report["target_addr"], format!("127.0.0.1:{port}"));
+    assert_eq!(report["max_tls_record_size"], 512);
+    assert_eq!(report["hybrid_pqc_full"]["client_hello_records"], 1);
+    assert!(
+        report["hybrid_pqc_fragmented"]["client_hello_records"]
+            .as_u64()
+            .is_some_and(|n| n >= 3),
+        "expected >= 3 TLS records, got {}",
+        report["hybrid_pqc_fragmented"]["client_hello_records"]
+    );
+    assert_eq!(report["hybrid_pqc_full"]["server_cert_chain_len"], 1);
+    assert!(report["hybrid_pqc_full"]["server_cert_chain_bytes"]
+        .as_u64()
+        .is_some_and(|n| n > 100));
+
+    {
+        let snis = observed_snis.lock().expect("lock snis");
+        assert_eq!(snis.len(), 4, "expected 4 matrix handshakes, got {snis:?}");
+        assert!(
+            snis.iter().all(|s| s.as_deref() == Some("localhost")),
+            "expected every probe to preserve SNI=localhost, got {snis:?}"
+        );
+    }
+
+    // 2. --all-ips works cleanly on loopback and emits BatchReport JSON.
+    let all_out = run_cli(&[
+        "--target",
+        "127.0.0.1",
+        "--all-ips",
+        "--port",
+        &port,
+        "--insecure",
+        "--json",
+    ])
+    .await?;
+    assert_eq!(
+        all_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&all_out.stderr)
+    );
+    let batch: serde_json::Value = serde_json::from_slice(&all_out.stdout)?;
+    assert_eq!(batch["total_targets"], 1);
+    assert_eq!(
+        batch["entries"][0]["tcp"]["verdict"],
+        "PqcReadyAndFragmentResilient"
+    );
+
+    // 3. Invalid --tls-record-size and family-mismatched --connect-to fail with exit 1.
+    let bad_rec = run_cli(&["--target", "127.0.0.1", "--tls-record-size", "16"]).await?;
+    assert_eq!(bad_rec.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad_rec.stderr).contains("32 and 16389"));
+
+    let bad_fam = run_cli(&["--target", "localhost", "--connect-to", "127.0.0.1", "-6"]).await?;
+    assert_eq!(bad_fam.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad_fam.stderr).contains("IP family"));
+    Ok(())
+}

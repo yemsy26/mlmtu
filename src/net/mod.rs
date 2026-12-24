@@ -11,4 +11,4 @@ pub mod fragmenter;
 pub mod resolve;
 
 pub use fragmenter::{FragmentedStream, MetricsHandle, StreamMetrics};
-pub use resolve::{resolve_target, IpFamily};
+pub use resolve::{resolve_all_targets, resolve_target, IpFamily};

@@ -331,6 +331,12 @@ impl fmt::Display for FailureKind {
     }
 }
 
+/// Minimum valid TLS record fragment size accepted by `rustls` (RFC 8446 §5.1).
+pub const MIN_TLS_RECORD_SIZE: usize = 32;
+/// Maximum valid TLS record fragment size accepted by `rustls` (16,384 B
+/// payload + 5 B TLS record header, RFC 8446 §5.1).
+pub const MAX_TLS_RECORD_SIZE: usize = 16_389;
+
 /// Parameters of a single TLS 1.3 handshake probe.
 #[derive(Debug, Clone)]
 pub struct ProbeConfig {
@@ -347,6 +353,10 @@ pub struct ProbeConfig {
     /// artificial segmentation (`usize::MAX`) while still measuring traffic.
     /// `Some(0)` is rejected with [`MlmtuError::InvalidChunkSize`].
     pub max_chunk_size: Option<usize>,
+    /// Optional TLS record-layer fragment cap (`32..=16389` bytes, passed to
+    /// `rustls::ClientConfig::max_fragment_size`, RFC 8446 Section 5.1) that
+    /// splits the outbound `ClientHello` across multiple `0x16` TLS records.
+    pub max_tls_record_size: Option<usize>,
     /// Optional non-blocking pause inserted between consecutive segments.
     pub inter_chunk_delay: Option<Duration>,
     /// Global deadline covering both the TCP connect and the TLS handshake,
@@ -380,21 +390,42 @@ pub struct HandshakeTelemetry {
     /// Bytes written to the TCP socket during the handshake (includes
     /// `ClientHello`, optional `ChangeCipherSpec`, and client `Finished`).
     pub bytes_sent: u64,
-    /// Exact wire length (`5 + record_length`) of the initial TLS
-    /// `ClientHello` record (RFC 8446, Sections 4.1.2 and 5.1), excluding
-    /// later handshake records such as `Finished`; `None` if no
-    /// `ClientHello` record was written (e.g. TCP connect failed).
+    /// Exact total wire length across all initial outbound TLS `ClientHello`
+    /// records (RFC 8446, Sections 4.1.2 and 5.1), excluding later handshake
+    /// records such as `Finished`; `None` if no `ClientHello` record was
+    /// written (e.g. TCP connect failed).
     #[serde(default)]
     pub client_hello_bytes: Option<u64>,
+    /// Number of outbound TLS `Handshake` (`0x16`) records carrying the
+    /// initial `ClientHello` flight (`1` normally; `> 1` when
+    /// `max_tls_record_size` fragments the `ClientHello` across records).
+    #[serde(default)]
+    pub client_hello_records: Option<u64>,
     /// Bytes read from the TCP socket during the handshake (the server
     /// flight: `ServerHello`, `EncryptedExtensions`, `Certificate`,
     /// `CertificateVerify`, `Finished`).
     pub bytes_received: u64,
-    /// Exact wire length (`5 + record_length`) of the initial TLS
-    /// `ServerHello` record (RFC 8446, Sections 4.1.3 and 5.1); `None` if
-    /// no `ServerHello` arrived before failure.
+    /// Exact wire length (`5 + record_length`) of the initial inbound TLS
+    /// `ServerHello` (or `HelloRetryRequest` when `hello_retry_request` is
+    /// `true`) record (RFC 8446, Sections 4.1.3, 4.1.4 and 5.1); `None` if
+    /// none arrived before failure.
     #[serde(default)]
     pub server_hello_bytes: Option<u64>,
+    /// `true` if the server's initial `ServerHello` record carried the
+    /// RFC 8446 Section 4.1.4 `HelloRetryRequest` sentinel `random` value,
+    /// adding an extra round-trip before key exchange completed.
+    #[serde(default)]
+    pub hello_retry_request: bool,
+    /// Number of X.509 certificates presented by the server in its
+    /// `Certificate` message (RFC 8446, Section 4.4.2), observed via
+    /// `rustls::Connection::peer_certificates()`; `None` on handshake failure.
+    #[serde(default)]
+    pub server_cert_chain_len: Option<usize>,
+    /// Total DER size in bytes of the server's presented certificate chain,
+    /// observed via `rustls::Connection::peer_certificates()`; `None` on
+    /// handshake failure.
+    #[serde(default)]
+    pub server_cert_chain_bytes: Option<u64>,
     /// Number of successful TCP write calls during the handshake; with
     /// `TCP_NODELAY` this approximates the number of segments emitted.
     pub write_syscalls: u64,
@@ -432,8 +463,12 @@ impl HandshakeTelemetry {
             handshake_duration_us,
             bytes_sent: metrics.bytes_written,
             client_hello_bytes: metrics.client_hello_record_bytes,
+            client_hello_records: metrics.client_hello_records,
             bytes_received: metrics.bytes_read,
             server_hello_bytes: metrics.server_hello_record_bytes,
+            hello_retry_request: metrics.hello_retry_request,
+            server_cert_chain_len: None,
+            server_cert_chain_bytes: None,
             write_syscalls: metrics.write_syscalls,
             read_syscalls: metrics.read_syscalls,
             time_to_first_server_byte_us: metrics.time_to_first_server_byte_us,
@@ -524,7 +559,14 @@ pub(crate) fn build_tls_client_config(
     profile: KeyExchangeProfile,
     allow_invalid_certs: bool,
     alpn_protocols: &[&[u8]],
+    max_tls_record_size: Option<usize>,
 ) -> Result<ClientConfig, MlmtuError> {
+    if let Some(sz) = max_tls_record_size {
+        if !(MIN_TLS_RECORD_SIZE..=MAX_TLS_RECORD_SIZE).contains(&sz) {
+            return Err(MlmtuError::InvalidTlsRecordSize(sz));
+        }
+    }
+
     let builder = ClientConfig::builder_with_provider(Arc::new(profile.crypto_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])?;
 
@@ -541,12 +583,18 @@ pub(crate) fn build_tls_client_config(
     if !alpn_protocols.is_empty() {
         client_config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
     }
+    client_config.max_fragment_size = max_tls_record_size;
     Ok(client_config)
 }
 
 /// Builds a TLS 1.3-only client configuration for a TCP `ProbeConfig`.
 fn build_client_config(config: &ProbeConfig) -> Result<ClientConfig, MlmtuError> {
-    build_tls_client_config(config.profile, config.allow_invalid_certs, &[])
+    build_tls_client_config(
+        config.profile,
+        config.allow_invalid_certs,
+        &[],
+        config.max_tls_record_size,
+    )
 }
 
 /// Executes one TLS 1.3 handshake probe and returns its telemetry.
@@ -624,6 +672,15 @@ pub async fn execute_tls_probe(config: ProbeConfig) -> Result<HandshakeTelemetry
     let telemetry = match outcome {
         Ok(Ok(tls_stream)) => {
             let (_, conn) = tls_stream.get_ref();
+            let (server_cert_chain_len, server_cert_chain_bytes) = match conn.peer_certificates() {
+                Some(certs) if !certs.is_empty() => {
+                    let total = certs.iter().fold(0_u64, |acc, c| {
+                        acc.saturating_add(u64::try_from(c.as_ref().len()).unwrap_or(u64::MAX))
+                    });
+                    (Some(certs.len()), Some(total))
+                }
+                _ => (None, None),
+            };
             HandshakeTelemetry {
                 profile_requested: profile,
                 succeeded: true,
@@ -637,8 +694,12 @@ pub async fn execute_tls_probe(config: ProbeConfig) -> Result<HandshakeTelemetry
                 handshake_duration_us,
                 bytes_sent: wire.bytes_written,
                 client_hello_bytes: wire.client_hello_record_bytes,
+                client_hello_records: wire.client_hello_records,
                 bytes_received: wire.bytes_read,
                 server_hello_bytes: wire.server_hello_record_bytes,
+                hello_retry_request: wire.hello_retry_request,
+                server_cert_chain_len,
+                server_cert_chain_bytes,
                 write_syscalls: wire.write_syscalls,
                 read_syscalls: wire.read_syscalls,
                 time_to_first_server_byte_us: wire.time_to_first_server_byte_us,
@@ -722,6 +783,7 @@ mod tests {
             target_addr: addr.to_string(),
             profile,
             max_chunk_size: None,
+            max_tls_record_size: None,
             inter_chunk_delay: None,
             timeout: Duration::from_secs(5),
             allow_invalid_certs: true,
@@ -773,6 +835,11 @@ mod tests {
             anyhow::bail!("server_hello_bytes not captured");
         };
         assert_eq!(h_sh - c_sh, 1088);
+        assert!(!hybrid.hello_retry_request);
+        assert!(!classic.hello_retry_request);
+        assert_eq!(hybrid.client_hello_records, Some(1));
+        assert_eq!(hybrid.server_cert_chain_len, Some(1));
+        assert!(hybrid.server_cert_chain_bytes.is_some_and(|b| b > 200));
         assert!(hybrid.read_syscalls >= 1);
         assert!(hybrid.time_to_first_server_byte_us.is_some());
         Ok(())
@@ -928,6 +995,120 @@ mod tests {
             execute_tls_probe(cfg).await,
             Err(MlmtuError::InvalidServerName(_))
         ));
+
+        let mut cfg = config(addr, KeyExchangeProfile::ClassicX25519);
+        cfg.max_tls_record_size = Some(16);
+        assert!(matches!(
+            execute_tls_probe(cfg).await,
+            Err(MlmtuError::InvalidTlsRecordSize(16))
+        ));
+    }
+
+    #[tokio::test]
+    async fn tls_record_size_fragments_client_hello_into_multiple_tls_records() -> anyhow::Result<()>
+    {
+        let addr = spawn_pqc_server().await?;
+        let mut cfg = config(addr, KeyExchangeProfile::HybridX25519MlKem768);
+        cfg.max_tls_record_size = Some(512);
+
+        let t = execute_tls_probe(cfg).await?;
+        assert!(t.succeeded, "{:?}", t.failure_reason);
+        assert_eq!(t.negotiated_kx_group.as_deref(), Some("X25519MLKEM768"));
+        // A ~1,420 B hybrid ClientHello split into <=512 B TLS records spans
+        // at least 3 distinct 0x16 TLS records.
+        assert!(
+            t.client_hello_records.is_some_and(|n| n >= 3),
+            "client_hello_records = {:?}",
+            t.client_hello_records
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn detects_real_hello_retry_request_from_rustls_server() -> anyhow::Result<()> {
+        // Server accepts only secp256r1; client offers [X25519, secp256r1]
+        // (sends only X25519 key_share initially) => real RFC 8446 §4.1.4 HRR.
+        let addr = spawn_tls_server(KeyExchangeProfile::ClassicSecP256r1.crypto_provider()).await?;
+
+        let provider = CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::SECP256R1],
+            ..aws_lc_rs::default_provider()
+        };
+        let client_cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertVerification::new()))
+            .with_no_client_auth();
+
+        let tcp = TcpStream::connect(addr).await?;
+        let stream = FragmentedStream::new(tcp, usize::MAX, None)?;
+        let metrics = stream.metrics_handle();
+        let connector = TlsConnector::from(Arc::new(client_cfg));
+        let tls = connector
+            .connect(ServerName::try_from("localhost")?, stream)
+            .await?;
+
+        let (_, conn) = tls.get_ref();
+        assert_eq!(
+            conn.negotiated_key_exchange_group()
+                .map(|g| format!("{:?}", g.name())),
+            Some("secp256r1".to_string())
+        );
+        assert!(
+            metrics.snapshot().hello_retry_request,
+            "expected real RFC 8446 HelloRetryRequest to be detected"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn three_cert_chain_reports_exact_len_and_der_bytes() -> anyhow::Result<()> {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+        let mut root_params = CertificateParams::new(Vec::<String>::new())?;
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root_key = KeyPair::generate()?;
+        let root_cert = root_params.self_signed(&root_key)?;
+
+        let mut int_params = CertificateParams::new(Vec::<String>::new())?;
+        int_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let int_key = KeyPair::generate()?;
+        let int_cert = int_params.signed_by(&int_key, &root_cert, &root_key)?;
+
+        let leaf_params = CertificateParams::new(vec!["localhost".to_string()])?;
+        let leaf_key = KeyPair::generate()?;
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &int_cert, &int_key)?;
+
+        let chain = vec![
+            leaf_cert.der().clone(),
+            int_cert.der().clone(),
+            root_cert.der().clone(),
+        ];
+        let expected_der_bytes: u64 = chain.iter().map(|c| c.as_ref().len() as u64).sum();
+
+        let server_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+        let server_config =
+            ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_no_client_auth()
+                .with_single_cert(chain, server_key)?;
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let mut sink = Vec::new();
+                    let _ = tls.read_to_end(&mut sink).await;
+                }
+            }
+        });
+
+        let t = execute_tls_probe(config(addr, KeyExchangeProfile::HybridX25519MlKem768)).await?;
+        assert!(t.succeeded, "{:?}", t.failure_reason);
+        assert_eq!(t.server_cert_chain_len, Some(3));
+        assert_eq!(t.server_cert_chain_bytes, Some(expected_der_bytes));
+        Ok(())
     }
 
     #[test]

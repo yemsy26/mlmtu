@@ -29,7 +29,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -67,7 +67,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build and run Docker image
         run: |
@@ -83,7 +83,6 @@ jobs:
 
       - name: Test composite action.yml (version=source)
         id: action_smoke
-        continue-on-error: true
         uses: ./
         with:
           version: source
@@ -92,6 +91,7 @@ jobs:
           timeout-ms: "200"
           format: json
           output-file: action-smoke.json
+          fail-on-error: "false"
 
       - name: Verify composite action output and exit code
         run: |
@@ -107,7 +107,7 @@ jobs:
       checks: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Run cargo-audit
         uses: rustsec/audit-check@v2

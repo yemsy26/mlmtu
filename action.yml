@@ -95,6 +95,10 @@ inputs:
     description: "Skip X.509 certificate chain validation (lab/self-signed only)."
     required: false
     default: "false"
+  fail-on-error:
+    description: "Fail the workflow step when mlmtu exits non-zero (true/false). Set to false when uploading SARIF or inspecting exit-code in a subsequent step."
+    required: false
+    default: "true"
   version:
     description: "Release tag to download (e.g. v0.5.0) or `source` to build from action checkout."
     required: false
@@ -204,6 +208,7 @@ runs:
         IN_FORMAT: ${{ inputs.format }}
         IN_OUTPUT_FILE: ${{ inputs.output-file }}
         IN_INSECURE: ${{ inputs.insecure }}
+        IN_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
       run: |
         set -euo pipefail
         ARGS=(
@@ -241,4 +246,7 @@ runs:
         set -e
 
         echo "exit_code=${CODE}" >> "${GITHUB_OUTPUT}"
+        if [ "${IN_FAIL_ON_ERROR}" = "false" ]; then
+          exit 0
+        fi
         exit "${CODE}"

@@ -311,7 +311,7 @@ pub async fn execute_quic_probe(
     }
 
     let tls_config = build_tls_client_config(config.profile, config.allow_invalid_certs, H3_ALPN)?;
-    let tls_provider = s2n_quic_rustls::Client::from(Arc::new(tls_config));
+    let tls_provider = s2n_quic::provider::tls::rustls::Client::from(Arc::new(tls_config));
 
     let bind_addr = match config.target_addr {
         SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
@@ -740,7 +740,7 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(vec![cert.der().clone()], key)?;
         server_config.alpn_protocols = vec![b"h3".to_vec()];
-        let tls = s2n_quic_rustls::Server::from(Arc::new(server_config));
+        let tls = s2n_quic::provider::tls::rustls::Server::from(Arc::new(server_config));
 
         let mut server = Server::builder()
             .with_tls(tls)

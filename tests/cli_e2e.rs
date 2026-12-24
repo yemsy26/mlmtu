@@ -311,7 +311,9 @@ async fn cli_quic_and_sarif_and_batch_and_diff_e2e() -> anyhow::Result<()> {
             .with_single_cert(vec![cert.der().clone()], key)?;
     quic_srv_cfg.alpn_protocols = vec![b"h3".to_vec()];
     let mut quic_srv = s2n_quic::Server::builder()
-        .with_tls(s2n_quic_rustls::Server::from(Arc::new(quic_srv_cfg)))
+        .with_tls(s2n_quic::provider::tls::rustls::Server::from(Arc::new(
+            quic_srv_cfg,
+        )))
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .with_io("127.0.0.1:0")
         .map_err(|e| anyhow::anyhow!("{e}"))?

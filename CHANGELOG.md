@@ -17,7 +17,7 @@ All notable changes to `mlmtu` are documented in this file.
 ### Changed
 - `HandshakeTelemetry` adds `server_hello_bytes`, `read_syscalls`, and `time_to_first_server_byte_us` (with `#[serde(default)]` for backwards-compatible deserialization of `v0.2.0` JSON snapshots in `mlmtu diff`).
 - `ProbeMatrixReport` adds `hybrid_group` and `server_hello_overhead_bytes`.
-- MSRV updated to Rust `1.92+` (required by `s2n-quic 1.89`).
+- MSRV updated to Rust `1.95+` (required by `s2n-quic 1.93`, which patches `RUSTSEC-2026-0676` / `CVE-2026-150127`).
 - Preserved 100% backwards compatibility for all existing CLI flags (`--target`, `--port`, `--mtu-chunk`, `--repeat`, `--sweep`, `-4`/`-6`, `--json`) and exit codes (`0`/`2`/`1`).
 
 ## [0.2.0] - 2026-12-19

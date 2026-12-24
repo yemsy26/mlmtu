@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yemsy26/mlmtu/actions/workflows/ci.yml/badge.svg)](https://github.com/yemsy26/mlmtu/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.92%2B%20%7C%20stable-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.95%2B%20%7C%20stable-orange.svg)](https://www.rust-lang.org/)
 
 Auditable network diagnostic CLI for evaluating **TLS 1.3 (RFC 8446)** and **QUIC / HTTP/3 (RFC 9000 / RFC 9001)** endpoint resilience under hybrid post-quantum key exchange (**`X25519MLKEM768`**, **`secp256r1MLKEM768`**, **`secp384r1MLKEM1024`** / **FIPS 203**), **ClientHello fragmentation** / **TCP segmentation**, multi-datagram UDP Initial flights, and **middlebox** interference.
 
@@ -54,7 +54,7 @@ X25519MLKEM768 was negotiated over QUIC/UDP (4 datagrams / 3725 B sent, 3 Initia
 
 ### Install from GitHub
 
-Requires Rust `1.92+` (stable) and `cmake` (for building `aws-lc-sys`).
+Requires Rust `1.95+` (stable) and `cmake` (for building `aws-lc-sys`).
 
 ```bash
 cargo install --git https://github.com/yemsy26/mlmtu.git
@@ -130,7 +130,7 @@ mlmtu diff baseline.json today.json --format sarif > regressions.sarif
 
 ## Architecture & Methodology
 
-- **Zero custom cryptography & pure `aws-lc-rs`:** All TLS 1.3 and QUIC cryptographic operations delegate to `rustls` (`0.23`) and `s2n-quic` (`1.89` via `s2n-quic-rustls`) backed exclusively by `aws-lc-rs`. `ring` is completely absent across all targets and dev-dependencies (`cargo tree -e all --target all -i ring` returns nothing).
+- **Zero custom cryptography & pure `aws-lc-rs`:** All TLS 1.3 and QUIC cryptographic operations delegate to `rustls` (`0.23`) and `s2n-quic` (`1.93` via `s2n-quic-rustls`) backed exclusively by `aws-lc-rs`. `ring` is completely absent across all targets and dev-dependencies (`cargo tree -e all --target all -i ring` returns nothing).
 - **Why `s2n-quic` over `quinn`:** `s2n-quic` natively exposes `on_key_exchange_group` from `rustls` (without unstable feature flags), provides a typed zero-overhead event subscriber (`DatagramSent`, `PacketSent`, `PacketReceived` including `Retry`, `PacketLost`, `MtuUpdated`), supports `with_initial_mtu` + `with_gso_disabled()`, and keeps the entire dependency tree 100% `ring`-free on every target.
 - **Bidirectional passive TLS record telemetry (`FragmentedStream`):** Wraps `tokio::net::TcpStream` with `TCP_NODELAY`, caps outbound writes, and passively parses the initial 6-byte outbound `ClientHello` and inbound `ServerHello` TLS record headers (RFC 8446 §§4.1.2, 4.1.3, 5.1) alongside `time_to_first_server_byte_us` and `read_syscalls` using lock-free `Arc`-shared atomics (`MetricsHandle`).
 - **Typed failure classification (`FailureKind`):** Inspects `rustls::Error`, `io::ErrorKind`, and QUIC `CRYPTO_ERROR` (`0x0100..=0x01FF`, RFC 9001 §4.8) to distinguish explicit TLS alerts (`TlsAlert`) from silent path drops (`PeerReset`, `PeerEof`, `Timeout`), certificate errors (`CertificateRejected`), and connect failures (`TcpConnect`).
